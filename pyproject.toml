@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pi-rfid-face-verification"
+version = "0.1.0"
+description = "Local Raspberry Pi RFID and face-verification desktop application"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+pi = [
+  "adafruit-blinka>=8.0",
+  "adafruit-circuitpython-pn532>=2.2.1",
+  "numpy>=1.24",
+  "opencv-contrib-python>=4.8",
+]
+
+[project.scripts]
+pi-face-verify = "pi_face_verify.app:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pi_face_verify*"]

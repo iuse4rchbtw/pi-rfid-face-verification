@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import re
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from .models import Person
+
+_UID_SEPARATORS = re.compile(r"[\s:-]+")
+_UID_HEX = re.compile(r"^[0-9A-F]+$")
+
+
+def normalize_uid(uid: str) -> str:
+    """Make reader and manually typed UIDs comparable before database lookup."""
+    normalized = _UID_SEPARATORS.sub("", uid).upper()
+    if not normalized or not _UID_HEX.fullmatch(normalized) or len(normalized) % 2:
+        raise ValueError("Card UID must contain an even number of hexadecimal digits.")
+    return normalized
+
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.initialize()
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        # Use a fresh connection per operation; SQLite connections should not be
+        # shared with the scanner or camera worker threads.
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def initialize(self) -> None:
+        with self.connection() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            # One person can own many cards; each card UID is globally unique.
+            # Face templates stay with the person record, while every scan result
+            # gets a separate audit row.
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS people (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    grade TEXT NOT NULL,
+                    section TEXT NOT NULL,
+                    photo_path TEXT NOT NULL,
+                    face_template BLOB NOT NULL,
+                    face_model_id TEXT NOT NULL DEFAULT 'legacy-unversioned',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS cards (
+                    uid TEXT PRIMARY KEY,
+                    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS cards_person_id_idx ON cards(person_id);
+                CREATE TABLE IF NOT EXISTS verification_events (
+                    id INTEGER PRIMARY KEY,
+                    uid TEXT NOT NULL,
+                    person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+                    success INTEGER NOT NULL CHECK (success IN (0, 1)),
+                    score REAL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            # Existing databases predate model IDs. Mark their templates as
+            # unversioned so the UI asks an admin to re-enroll instead of guessing.
+            people_columns = {
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(people)")
+            }
+            if "face_model_id" not in people_columns:
+                conn.execute(
+                    """ALTER TABLE people ADD COLUMN face_model_id TEXT NOT NULL
+                       DEFAULT 'legacy-unversioned'"""
+                )
+
+    def create_person(
+        self,
+        name: str,
+        grade: str,
+        section: str,
+        photo_path: Path,
+        face_template: bytes,
+        card_uids: list[str],
+        *,
+        face_model_id: str = "legacy-unversioned",
+    ) -> Person:
+        values = [name.strip(), grade.strip(), section.strip()]
+        if not all(values):
+            raise ValueError("Name, grade, and section are required.")
+        if not photo_path.is_file():
+            raise ValueError("The selected photo does not exist.")
+        if not face_template:
+            raise ValueError("Face template is empty; check the face model.")
+        if not face_model_id.strip():
+            raise ValueError("Face model identifier is required.")
+        uids = [normalize_uid(uid) for uid in card_uids]
+        if not uids:
+            raise ValueError("Add at least one RFID card.")
+        if len(set(uids)) != len(uids):
+            raise ValueError("The same card was added more than once.")
+
+        try:
+            # Insert the person and all of their cards in one transaction. If a
+            # card belongs to someone else, SQLite rolls the whole enrollment back.
+            with self.connection() as conn:
+                cursor = conn.execute(
+                    """INSERT INTO people
+                       (name, grade, section, photo_path, face_template, face_model_id)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        *values,
+                        str(photo_path),
+                        sqlite3.Binary(face_template),
+                        face_model_id,
+                    ),
+                )
+                person_id = int(cursor.lastrowid)
+                conn.executemany(
+                    "INSERT INTO cards (uid, person_id) VALUES (?, ?)",
+                    [(uid, person_id) for uid in uids],
+                )
+        except sqlite3.IntegrityError as exc:
+            if "cards.uid" in str(exc):
+                raise ValueError("One of those RFID cards is already registered.") from exc
+            raise
+        return Person(
+            person_id,
+            *values,
+            photo_path,
+            face_template,
+            face_model_id,
+            tuple(uids),
+        )
+
+    def find_person_by_card(self, uid: str) -> Person | None:
+        normalized = normalize_uid(uid)
+        with self.connection() as conn:
+            row = conn.execute(
+                """SELECT p.* FROM people p
+                   JOIN cards c ON c.person_id = p.id WHERE c.uid = ?""",
+                (normalized,),
+            ).fetchone()
+            if row is None:
+                return None
+            cards = conn.execute(
+                "SELECT uid FROM cards WHERE person_id = ? ORDER BY uid",
+                (row["id"],),
+            ).fetchall()
+        return self._person(row, tuple(card["uid"] for card in cards))
+
+    def list_people(self) -> list[Person]:
+        with self.connection() as conn:
+            rows = conn.execute("SELECT * FROM people ORDER BY name COLLATE NOCASE").fetchall()
+            cards_by_person: dict[int, list[str]] = {}
+            for row in conn.execute("SELECT person_id, uid FROM cards ORDER BY uid"):
+                cards_by_person.setdefault(int(row["person_id"]), []).append(row["uid"])
+        return [
+            self._person(row, tuple(cards_by_person.get(int(row["id"]), [])))
+            for row in rows
+        ]
+
+    def get_person(self, person_id: int) -> Person | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM people WHERE id = ?", (person_id,)).fetchone()
+            if row is None:
+                return None
+            cards = conn.execute(
+                "SELECT uid FROM cards WHERE person_id = ? ORDER BY uid",
+                (person_id,),
+            ).fetchall()
+        return self._person(row, tuple(card["uid"] for card in cards))
+
+    def update_face_template(
+        self,
+        person_id: int,
+        photo_path: Path,
+        face_template: bytes,
+        face_model_id: str,
+    ) -> None:
+        if not photo_path.is_file():
+            raise ValueError("The selected photo does not exist.")
+        if not face_template or not face_model_id.strip():
+            raise ValueError("A face template and model identifier are required.")
+        with self.connection() as conn:
+            cursor = conn.execute(
+                """UPDATE people
+                   SET photo_path = ?, face_template = ?, face_model_id = ?
+                   WHERE id = ?""",
+                (
+                    str(photo_path),
+                    sqlite3.Binary(face_template),
+                    face_model_id,
+                    person_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Person no longer exists; refresh the people list.")
+
+    def record_verification(
+        self,
+        uid: str,
+        person_id: int | None,
+        success: bool,
+        score: float | None,
+        detail: str,
+    ) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO verification_events (uid, person_id, success, score, detail)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (normalize_uid(uid), person_id, int(success), score, detail),
+            )
+
+    def counts(self) -> tuple[int, int, int]:
+        with self.connection() as conn:
+            people = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+            cards = conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
+            events = conn.execute("SELECT COUNT(*) FROM verification_events").fetchone()[0]
+        return int(people), int(cards), int(events)
+
+    def recent_events(self, limit: int = 8) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            return conn.execute(
+                """SELECT e.*, p.name FROM verification_events e
+                   LEFT JOIN people p ON p.id = e.person_id
+                   ORDER BY e.id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+
+    @staticmethod
+    def _person(row: sqlite3.Row, cards: tuple[str, ...]) -> Person:
+        return Person(
+            int(row["id"]),
+            str(row["name"]),
+            str(row["grade"]),
+            str(row["section"]),
+            Path(row["photo_path"]),
+            bytes(row["face_template"]),
+            str(row["face_model_id"] or "legacy-unversioned"),
+            cards,
+        )

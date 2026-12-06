@@ -1,0 +1,146 @@
+# Pi RFID Face Verification
+
+A local desktop application for registering people, associating multiple RFID cards with each person, and verifying a scanned card against a face photo. It uses Tkinter, SQLite, a PN532 reader over SPI, and OpenCV YuNet/SFace inference. Normal startup uses production hardware/model settings; separate launchers select the clearly marked exact-image demo mode.
+
+## Run in production mode
+
+Normal startup now defaults to production adapters: PN532 RFID over SPI, a USB camera through OpenCV, and YuNet/SFace inference. Install the optional Pi dependencies and download the two ONNX files as described below, or override their paths with the model environment variables. Production startup fails with a clear error if hardware support or model files are missing.
+
+```bash
+# Run from the project directory.
+python -m pi_face_verify.app
+```
+
+The main screen continuously waits for card scans. A known, registered card starts a face check; an unknown card is denied without activating the camera. With `opencv` or `picamera2` camera mode, the camera starts only after a known card scan, waits up to 10 seconds for exactly one face, and then compares it to that person's stored face template. If no single face appears in that time, the attempt fails closed. The camera is stopped after the attempt. Only one face-verification camera session runs at once.
+
+During a real camera check, a separate window shows a throttled live webcam preview while the app waits for a face. Close the window or select **Cancel verification** to stop that attempt; the card scan remains denied and the main scanner resumes.
+
+In the **People & cards** tab, register a person with name, grade, section, and a photo. Use one front-facing, well-lit photo with the face unobstructed and large in the frame; crop out other people and distant backgrounds. Large photos are resized for detection while the original is retained for embedding. When the register dialog opens, it takes over RFID scans: tap one or more cards and their UIDs are added to that person. The main-screen verification handler does not receive those taps. You can also type UIDs in the dialog. After saving or closing it, the main screen resumes handling card taps. Select a person and choose **Re-enroll face** to replace their photo and face template without changing their RFID cards.
+
+Templates are tagged with a fingerprint of the configured face-model files. Existing databases are migrated automatically; templates created before this metadata existed are marked unknown and must be re-enrolled before they can be verified. Re-enrollment is also required after changing either model file. This avoids comparing embeddings made by incompatible model versions.
+
+## Run the demo
+
+The demo launchers explicitly force mock RFID, file-based camera input, and exact-image comparison. They work without Pi hardware or model weights:
+
+```bash
+bash run-demo.sh
+```
+
+On Windows PowerShell, run `.\run-demo.ps1`. The demo overview has a manual RFID UID entry; when a known card is simulated, choose an image to check. Demo verification passes only when that file's bytes are identical to the enrollment photo. File-camera mode does not have the 10-second camera wait. This is only for practicing the screens and persistence: demo verification is **not face recognition and must never be used for access control**.
+
+### Test a USB webcam on Windows
+
+Install the CPU inference packages, download the YuNet and SFace ONNX files using the model-download steps in the Raspberry Pi setup section, then set their paths in PowerShell. The mock RFID reader lets you exercise the flow without a PN532:
+
+```powershell
+python -m pip install -r requirements.txt
+$env:PI_RFID_READER = "mock"
+$env:PI_CAMERA = "opencv"
+$env:PI_CAMERA_DEVICE = "0"
+$env:PI_FACE_ENGINE = "opencv"
+$env:PI_FACE_DETECTOR_MODEL = "C:\models\face_detection_yunet_2023mar.onnx"
+$env:PI_FACE_RECOGNIZER_MODEL = "C:\models\face_recognition_sface_2021dec.onnx"
+python -m pi_face_verify.app
+```
+
+In the app, register a person with a clear face photo and a test UID. On the main screen, enter that UID under **Demo card UID** and select the webcam's device index if `0` is not your camera. The webcam starts only after the registered UID is scanned; face the camera within 10 seconds. Use `1` for `PI_CAMERA_DEVICE` if another camera is index `0`.
+
+Data is stored locally in `data/verification.sqlite3` and `data/photos/`. Override the location with `PI_APP_DATA_DIR`. Keep backups and access to these files protected.
+
+## Raspberry Pi 4 setup
+
+1. Enable SPI in `raspi-config`, reboot, and verify `/dev/spidev0.0` exists.
+2. Set your PN532 breakout's interface switches/jumpers to **SPI**. Connect it to SPI0:
+
+   | PN532 breakout | Raspberry Pi 4 |
+   | --- | --- |
+   | VCC | 3V3 (pin 1), if supported by your breakout |
+   | GND | Ground (pin 6) |
+   | SS / SSEL / CS | SPI0 CE0 / GPIO8 (pin 24), default `D8` |
+   | SCK | SPI0 SCLK / GPIO11 (pin 23) |
+   | MOSI | SPI0 MOSI / GPIO10 (pin 19) |
+   | MISO | SPI0 MISO / GPIO9 (pin 21) |
+   | RST / IRQ | Not used by this SPI adapter |
+
+   PN532 breakout layouts and voltage requirements differ. Follow the specific board's SPI and power documentation, and never apply 5 V logic to Raspberry Pi GPIO. Change the chip-select board pin with `PI_RFID_CS_PIN` if you use a different SPI CE line.
+3. Install Tkinter, PN532/Blinka, camera, and OpenCV packages. Raspberry Pi OS package names and OpenCV builds vary by release. One option is:
+
+   ```bash
+   sudo apt update
+   sudo apt install python3-tk python3-opencv python3-venv
+   python3 -m venv --system-site-packages .venv
+   . .venv/bin/activate
+   python -m pip install -e .
+   python -m pip install adafruit-blinka adafruit-circuitpython-pn532
+   ```
+
+   Check that the installed OpenCV build includes `FaceDetectorYN` and `FaceRecognizerSF`. If not, use a compatible `opencv-contrib-python` build for your OS/Python release. The project's `pi` extra lists pip dependencies, but ARM wheel availability can vary.
+4. Download the two ONNX files into `models/`. The official OpenCV model cards are [YuNet](https://huggingface.co/opencv/face_detection_yunet) and [SFace](https://huggingface.co/opencv/face_recognition_sface). From Bash on Linux/macOS:
+
+   ```bash
+   mkdir -p models
+   curl -L "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx" \
+     -o models/face_detection_yunet_2023mar.onnx
+   curl -L "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx" \
+     -o models/face_recognition_sface_2021dec.onnx
+   ```
+
+   In Windows PowerShell, use:
+
+   ```powershell
+   New-Item -ItemType Directory -Force models | Out-Null
+   Invoke-WebRequest "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx" `
+     -OutFile "models\face_detection_yunet_2023mar.onnx"
+   Invoke-WebRequest "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx" `
+     -OutFile "models\face_recognition_sface_2021dec.onnx"
+   ```
+
+   Model weights are intentionally excluded from Git (about 39 MB combined). The production defaults look for the downloaded files in `models/`; set the model path environment variables if you keep them elsewhere. The model repositories may have terms separate from this app's license, so review them before redistributing the weights. These are CPU-run models; no accelerator is required.
+
+   If YuNet reports no face for a suitable photo, start with the documented `2023mar` detector and confirm the photo is front-facing, well-lit, and tightly framed. The newer `2026may` export needs a compatible OpenCV 5 runtime; an incompatible OpenCV/model combination may fail to detect faces even when the model file loads.
+5. Configure and launch:
+
+   ```bash
+   export PI_RFID_READER=pn532
+   export PI_RFID_CS_PIN=D8
+   export PI_CAMERA=opencv
+   export PI_FACE_ENGINE=opencv
+   export PI_FACE_DETECTOR_MODEL="$HOME/models/face_detection_yunet_2023mar.onnx"
+   export PI_FACE_RECOGNIZER_MODEL="$HOME/models/face_recognition_sface_2021dec.onnx"
+   python -m pi_face_verify.app
+   ```
+
+   For a USB webcam, use `PI_CAMERA=opencv`; the default device index is `0`, configurable with `PI_CAMERA_DEVICE`. To inspect camera indexes on Raspberry Pi OS, use `v4l2-ctl --list-devices` (from the `v4l-utils` package). For a desktop/file-based camera test, set `PI_CAMERA=file`. PN532 SPI uses the board's default SPI pins; `PI_RFID_CS_PIN` defaults to `D8` (GPIO8 / CE0).
+
+## Model recommendation and limitations
+
+For an 8 GB Raspberry Pi 4, start with **OpenCV YuNet + SFace on the CPU**: YuNet is a compact face detector and SFace produces a compact face embedding; inference needs only a single captured frame and one stored embedding per person. This is a practical lightweight baseline without a neural accelerator. Actual latency and accuracy depend on the Pi OS/OpenCV build, camera, image size, lighting, and thermal conditions; this project has not been tested on Raspberry Pi hardware.
+
+The default cosine threshold is `0.40` (`PI_FACE_THRESHOLD`). OpenCV's published SFace benchmark threshold is not a security guarantee: tune this value using representative, consented images from the real camera and evaluate false accepts and false rejects before any deployment. The app requires exactly one detectable face in each image. It has **no liveness / anti-spoofing check**, so a printed or displayed photo may fool the face matcher. Do not rely on it as the sole access-control or attendance decision. Provide a human review and a non-biometric alternative.
+
+Face photos and templates are sensitive biometric data, especially for children. Obtain appropriate consent and legal authorization, limit who can use the device, encrypt/protect the storage volume and backups, define a deletion/retention policy, and avoid collecting more data than needed. SQLite and the local photo directory are not encrypted by this application.
+
+## Configuration
+
+| Variable | Default | Values / purpose |
+| --- | --- | --- |
+| `PI_APP_DATA_DIR` | `./data` | Local database and photo storage |
+| `PI_RFID_READER` | `pn532` | `mock` or `pn532` |
+| `PI_RFID_CS_PIN` | `D8` | Blinka board pin used for PN532 chip select (GPIO8 / CE0 by default) |
+| `PI_CAMERA` | `opencv` | `file`, `opencv`, or `picamera2`; real cameras activate only after a known card scan |
+| `PI_CAMERA_DEVICE` | `0` | OpenCV camera device index |
+| `PI_FACE_ENGINE` | `opencv` | `demo` or `opencv` |
+| `PI_FACE_DETECTOR_MODEL` | `./models/face_detection_yunet_2023mar.onnx` | YuNet ONNX path |
+| `PI_FACE_RECOGNIZER_MODEL` | `./models/face_recognition_sface_2021dec.onnx` | SFace ONNX path |
+| `PI_FACE_THRESHOLD` | `0.40` | Cosine similarity threshold, 0 to 1 |
+
+The application fails closed on unknown cards and face-engine errors. Registering a person requires one card, a photo with exactly one detectable face when OpenCV is enabled, and a working configured face engine.
+
+## Tests
+
+Run the host-safe tests without Pi hardware or OpenCV:
+
+```bash
+python -m unittest discover -s tests -v
+```

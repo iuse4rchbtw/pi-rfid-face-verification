@@ -1,0 +1,7 @@
+# PN532 SPI reader support
+adafruit-blinka>=8.0
+adafruit-circuitpython-pn532>=2.2.1
+
+# YuNet/SFace CPU inference
+numpy>=1.24
+opencv-contrib-python>=4.8

@@ -1,0 +1,237 @@
+import os
+import sqlite3
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from pi_face_verify.config import Settings
+from pi_face_verify.database import Database, normalize_uid
+from pi_face_verify.faces import (
+    DemoFaceEngine,
+    FaceDetectionError,
+    OpenCVSFaceEngine,
+    verify_from_camera,
+)
+from pi_face_verify.hardware import MockRFIDReader, PN532Reader
+from pi_face_verify.models import FaceMatch
+
+
+class DatabaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.photo = root / "photo.jpg"
+        self.photo.write_bytes(b"enrollment-photo")
+        self.database = Database(root / "app.sqlite3")
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_persists_person_and_multiple_cards(self) -> None:
+        person = self.database.create_person(
+            "Ada Lovelace", "10", "B", self.photo, b"face-template", ["04:a1:02:ff", "10-20"]
+        )
+
+        found = self.database.find_person_by_card("04 A1 02 FF")
+
+        self.assertIsNotNone(found)
+        self.assertEqual(found.id, person.id)
+        self.assertEqual(found.cards, ("04A102FF", "1020"))
+        self.assertEqual(found.face_model_id, "legacy-unversioned")
+        self.assertEqual(self.database.counts(), (1, 2, 0))
+
+    def test_migrates_existing_people_to_unknown_model_and_reenroll_preserves_cards(self) -> None:
+        legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
+        connection = sqlite3.connect(legacy_path)
+        try:
+            connection.execute(
+                """CREATE TABLE people (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    grade TEXT NOT NULL,
+                    section TEXT NOT NULL,
+                    photo_path TEXT NOT NULL,
+                    face_template BLOB NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            connection.execute(
+                """INSERT INTO people (id, name, grade, section, photo_path, face_template)
+                   VALUES (1, 'Ada', '10', 'B', ?, ?)""",
+                (str(self.photo), b"old-template"),
+            )
+            connection.execute(
+                """CREATE TABLE cards (
+                    uid TEXT PRIMARY KEY,
+                    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            connection.execute("INSERT INTO cards (uid, person_id) VALUES ('0102', 1)")
+            connection.commit()
+        finally:
+            connection.close()
+
+        migrated = Database(legacy_path)
+        old_person = migrated.get_person(1)
+        self.assertIsNotNone(old_person)
+        self.assertEqual(old_person.face_model_id, "legacy-unversioned")
+
+        migrated.update_face_template(1, self.photo, b"new-template", "model-sha256")
+        updated = migrated.find_person_by_card("0102")
+        self.assertEqual(updated.face_template, b"new-template")
+        self.assertEqual(updated.face_model_id, "model-sha256")
+        self.assertEqual(updated.cards, ("0102",))
+
+    def test_duplicate_card_rolls_back_person_creation(self) -> None:
+        self.database.create_person("First", "9", "A", self.photo, b"first", ["0102"])
+
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            self.database.create_person("Second", "9", "A", self.photo, b"second", ["0304", "0102"])
+
+        self.assertEqual(self.database.counts(), (1, 1, 0))
+
+    def test_rejects_malformed_or_repeated_uids(self) -> None:
+        with self.assertRaises(ValueError):
+            normalize_uid("not-a-card")
+        with self.assertRaisesRegex(ValueError, "more than once"):
+            self.database.create_person("Ada", "10", "B", self.photo, b"x", ["aabb", "AA:BB"])
+
+
+class AdapterTests(unittest.TestCase):
+    def test_face_detection_scales_large_photos_before_yunet(self) -> None:
+        class FakeImage:
+            def __init__(self, height: int, width: int):
+                self.shape = (height, width, 3)
+
+        class FakeCV2:
+            INTER_AREA = 1
+            INTER_CUBIC = 2
+
+            def resize(self, _image: FakeImage, size: tuple[int, int], interpolation: int):
+                self.size = size
+                self.interpolation = interpolation
+                return FakeImage(size[1], size[0])
+
+        class NoFaceDetector:
+            def setInputSize(self, size: tuple[int, int]) -> None:
+                self.input_size = size
+
+            def detect(self, _image: FakeImage) -> tuple[None, None]:
+                return None, None
+
+        engine = object.__new__(OpenCVSFaceEngine)
+        engine._cv2 = FakeCV2()
+        engine._detector = NoFaceDetector()
+
+        with self.assertRaisesRegex(FaceDetectionError, "tighter crop"):
+            engine._embedding(FakeImage(3000, 4000))
+
+        self.assertEqual(engine._cv2.size, (1280, 960))
+        self.assertEqual(engine._detector.input_size, (1280, 960))
+
+    def test_demo_engine_only_accepts_identical_image_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            enrolled = Path(directory) / "enrolled.jpg"
+            identical = Path(directory) / "copy.jpg"
+            different = Path(directory) / "different.jpg"
+            enrolled.write_bytes(b"image bytes")
+            identical.write_bytes(b"image bytes")
+            different.write_bytes(b"different image bytes")
+            engine = DemoFaceEngine()
+            template = engine.enroll(enrolled)
+
+            self.assertTrue(engine.verify(template, identical).matched)
+            self.assertFalse(engine.verify(template, different).matched)
+
+    def test_mock_reader_and_pn532_uid_format_are_hardware_independent(self) -> None:
+        reader = MockRFIDReader()
+        reader.feed("04AABBCC")
+
+        self.assertEqual(reader.read_uid(0.1), "04AABBCC")
+        self.assertEqual(PN532Reader.format_uid(bytes([0x04, 0x01, 0x02, 0xFF])), "040102FF")
+
+    def test_camera_waits_for_a_face_then_verifies(self) -> None:
+        class CameraStub:
+            def capture(self) -> int:
+                return 1
+
+        class FaceEngineStub:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def verify(self, _template: bytes, _image: int) -> FaceMatch:
+                self.calls += 1
+                if self.calls < 3:
+                    raise FaceDetectionError(0)
+                return FaceMatch(True, 0.9)
+
+        # Simulate someone stepping into view after two empty camera frames.
+        match = verify_from_camera(CameraStub(), FaceEngineStub(), b"template", 1.0)
+
+        self.assertTrue(match.matched)
+        self.assertEqual(match.score, 0.9)
+
+    def test_camera_wait_stops_at_timeout(self) -> None:
+        class CameraStub:
+            def capture(self) -> int:
+                return 1
+
+        class NoFaceEngine:
+            def verify(self, _template: bytes, _image: int) -> FaceMatch:
+                raise FaceDetectionError(0)
+
+        with self.assertRaisesRegex(TimeoutError, "within 0.01 seconds"):
+            verify_from_camera(CameraStub(), NoFaceEngine(), b"template", 0.01)
+
+    def test_camera_publishes_preview_frames_and_honors_cancel(self) -> None:
+        cancelled = threading.Event()
+        published: list[int] = []
+
+        class CameraStub:
+            def capture(self) -> int:
+                return 1
+
+        class UnusedEngine:
+            def verify(self, _template: bytes, _image: int) -> FaceMatch:
+                raise AssertionError("Cancellation should happen before inference.")
+
+        def cancel_after_preview(frame: int) -> None:
+            published.append(frame)
+            cancelled.set()
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            verify_from_camera(
+                CameraStub(),
+                UnusedEngine(),
+                b"template",
+                on_frame=cancel_after_preview,
+                cancel_event=cancelled,
+            )
+        self.assertEqual(published, [1])
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_normal_startup_defaults_to_production_adapters(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(os.environ, {}, clear=True):
+                settings = Settings.from_env(root)
+
+        self.assertEqual(settings.rfid_reader, "pn532")
+        self.assertEqual(settings.camera, "opencv")
+        self.assertEqual(settings.face_engine, "opencv")
+        self.assertEqual(
+            settings.detector_model,
+            root / "models" / "face_detection_yunet_2023mar.onnx",
+        )
+        self.assertEqual(
+            settings.recognizer_model,
+            root / "models" / "face_recognition_sface_2021dec.onnx",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
