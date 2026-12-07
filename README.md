@@ -25,7 +25,7 @@ For a folder tree organized as `parent/grade/section/image`, use the separate CL
 python -m pi_face_verify.mass_enroll /path/to/parent
 ```
 
-It prepares face templates first and skips unreadable files or photos without exactly one detectable face. Then it continuously waits for the next PN532 card; type `skip` to move past a person or `quit` to stop. If a tapped card is already assigned, remove it and tap a different card. Photos are copied into the app's local `data/photos/` directory, and new people use the same SQLite database as the GUI.
+It prepares face templates first and skips unreadable files or photos without exactly one detectable face. Then it continuously waits for the next PN532 card; type `skip` to move past a person or `quit` to stop. If a tapped card is already assigned, remove it and tap a different card. When a surname repeats within the same grade and section, later people get a numeric suffix (for example, `DELA CRUZ 2`); existing database entries are included when choosing the next number. Photos are copied into the app's local `data/photos/` directory, and new people use the same SQLite database as the GUI.
 
 The CLI selects its reader from `PI_RFID_READER`, just like the GUI: `pn532` (the default) waits for physical PN532 I2C card taps, while `mock` accepts a typed UID at the terminal for each image. Set `PI_FACE_ENGINE=demo` only for exact-image workflow testing, not real face matching.
 

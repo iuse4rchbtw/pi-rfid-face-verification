@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import queue
+import re
 import shutil
 import sys
 import threading
@@ -15,7 +16,7 @@ from .config import Settings
 from .database import Database, normalize_uid
 from .faces import DemoFaceEngine, OpenCVSFaceEngine
 from .hardware import MockRFIDReader, PN532Reader
-from .models import FaceEngine, RFIDReader
+from .models import FaceEngine, Person, RFIDReader
 
 IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".webp"}
 
@@ -124,6 +125,38 @@ def _prepare_enrollments(
     return prepared
 
 
+def _assign_enrollment_names(
+    enrollments: list[PreparedEnrollment],
+    existing_people: list[Person],
+) -> list[str]:
+    """Append sequential suffixes to repeated surnames within each grade/section."""
+    used_suffixes: dict[tuple[str, str, str], set[int]] = {}
+    for person in existing_people:
+        match = re.fullmatch(r"(.+?)\s+(\d+)", person.name.strip())
+        base_name = person.name.strip()
+        suffix = 1
+        if match and int(match.group(2)) >= 2:
+            base_name = match.group(1)
+            suffix = int(match.group(2))
+        key = (person.grade.casefold(), person.section.casefold(), base_name.casefold())
+        used_suffixes.setdefault(key, set()).add(suffix)
+
+    assigned: list[str] = []
+    for enrollment in enrollments:
+        image = enrollment.image
+        key = (image.grade.casefold(), image.section.casefold(), image.last_name.casefold())
+        suffixes = used_suffixes.setdefault(key, set())
+        if not suffixes:
+            name = image.last_name
+            suffixes.add(1)
+        else:
+            suffix = max(suffixes) + 1
+            name = f"{image.last_name} {suffix}"
+            suffixes.add(suffix)
+        assigned.append(name)
+    return assigned
+
+
 def _command_action(line: str, mock_mode: bool) -> tuple[str, str | None]:
     """Parse terminal controls and mock UID input without mixing them with scans."""
     command = line.strip()
@@ -222,6 +255,7 @@ def _register_directory(
         print("No images could be prepared; no cards were registered.", file=sys.stderr)
         return 1
 
+    enrollment_names = _assign_enrollment_names(prepared, database.list_people())
     mock_mode = settings.rfid_reader == "mock"
     if mock_mode:
         print("Mock RFID mode: enter a card UID in the terminal for each image.")
@@ -242,10 +276,14 @@ def _register_directory(
     photos_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        for index, item in enumerate(prepared, start=1):
+        for index, (item, enrollment_name) in enumerate(
+            zip(prepared, enrollment_names, strict=True),
+            start=1,
+        ):
             image = item.image
             print(
-                f"\n[{index}/{len(prepared)}] {image.grade}/{image.section}/{image.last_name}"
+                f"\n[{index}/{len(prepared)}] "
+                f"{image.grade}/{image.section}/{enrollment_name}"
             )
             while True:
                 action, uid, previous_uid_at = _wait_for_card(
@@ -277,7 +315,7 @@ def _register_directory(
                 try:
                     shutil.copy2(image.path, photo_copy)
                     database.create_person(
-                        image.last_name,
+                        enrollment_name,
                         image.grade,
                         image.section,
                         photo_copy,

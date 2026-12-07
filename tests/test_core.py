@@ -168,11 +168,26 @@ class AdapterTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            photo = root / "12" / "ABAD" / "B01 DELA CRUZ.png"
-            photo.parent.mkdir(parents=True)
-            photo.write_bytes(b"fixture-photo")
+            photos = [
+                root / "12" / "ABAD" / "B01 DELA CRUZ.png",
+                root / "12" / "ABAD" / "B02 DELA CRUZ.png",
+                root / "12" / "SANTOS" / "B03 DELA CRUZ.png",
+            ]
+            for photo in photos:
+                photo.parent.mkdir(parents=True, exist_ok=True)
+                photo.write_bytes(b"fixture-photo")
             data_dir = root / "app-data"
             database = Database(data_dir / "verification.sqlite3")
+            existing_photo = root / "existing.png"
+            existing_photo.write_bytes(b"existing-photo")
+            database.create_person(
+                "DELA CRUZ",
+                "12",
+                "ABAD",
+                existing_photo,
+                b"existing-template",
+                ["00000001"],
+            )
             settings = SimpleNamespace(rfid_reader="mock", data_dir=data_dir)
             reader = MockRFIDReader()
 
@@ -180,7 +195,11 @@ class AdapterTests(unittest.TestCase):
                 patch("pi_face_verify.mass_enroll._read_terminal_commands"),
                 patch(
                     "pi_face_verify.mass_enroll._wait_for_card",
-                    return_value=("uid", "04A102FF", 1.0),
+                    side_effect=[
+                        ("uid", "04A102FF", 1.0),
+                        ("uid", "05060708", 2.0),
+                        ("uid", "090A0B0C", 3.0),
+                    ],
                 ),
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(io.StringIO()),
@@ -194,9 +213,21 @@ class AdapterTests(unittest.TestCase):
                 )
 
             person = database.find_person_by_card("04A102FF")
+            second_person = database.find_person_by_card("05060708")
+            other_section_person = database.find_person_by_card("090A0B0C")
             self.assertEqual(result, 0)
             self.assertIsNotNone(person)
-            self.assertEqual((person.grade, person.section, person.name), ("12", "ABAD", "DELA CRUZ"))
+            self.assertEqual(
+                (person.grade, person.section, person.name),
+                ("12", "ABAD", "DELA CRUZ 2"),
+            )
+            self.assertIsNotNone(second_person)
+            self.assertEqual(second_person.name, "DELA CRUZ 3")
+            self.assertIsNotNone(other_section_person)
+            self.assertEqual(
+                (other_section_person.section, other_section_person.name),
+                ("SANTOS", "DELA CRUZ"),
+            )
             self.assertEqual(person.face_template, b"fixture-template")
             self.assertTrue(person.photo_path.is_file())
 
