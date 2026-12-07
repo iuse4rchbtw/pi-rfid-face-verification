@@ -53,6 +53,46 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(found.face_model_id, "legacy-unversioned")
         self.assertEqual(self.database.counts(), (1, 2, 0))
 
+    def test_updates_and_deletes_person_without_losing_audit_history(self) -> None:
+        person = self.database.create_person(
+            "Ada Lovelace",
+            "10",
+            "B",
+            self.photo,
+            b"face-template",
+            ["04A102FF"],
+        )
+        self.database.record_verification(
+            "04A102FF",
+            person.id,
+            True,
+            0.91,
+            "Face matched",
+            125.0,
+        )
+
+        self.database.update_person_details(person.id, "  Ada Byron  ", " 11 ", " C ")
+        updated = self.database.get_person(person.id)
+        self.assertIsNotNone(updated)
+        self.assertEqual(
+            (updated.name, updated.grade, updated.section),
+            ("Ada Byron", "11", "C"),
+        )
+        self.assertEqual(updated.cards, ("04A102FF",))
+        self.assertEqual(updated.photo_path, self.photo)
+        self.assertEqual(updated.face_template, b"face-template")
+
+        deleted = self.database.delete_person(person.id)
+        self.assertEqual(deleted.id, person.id)
+        self.assertEqual(deleted.cards, ("04A102FF",))
+        self.assertIsNone(self.database.find_person_by_card("04A102FF"))
+        self.assertEqual(self.database.counts(), (0, 0, 1))
+        event = self.database.recent_events()[0]
+        self.assertIsNone(event["person_id"])
+        self.assertEqual(event["uid"], "04A102FF")
+        with self.assertRaisesRegex(ValueError, "no longer exists"):
+            self.database.delete_person(person.id)
+
     def test_migrates_existing_people_to_unknown_model_and_reenroll_preserves_cards(self) -> None:
         legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
         connection = sqlite3.connect(legacy_path)
@@ -132,6 +172,40 @@ class DatabaseTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_managed_photo_cleanup_preserves_shared_and_external_photos(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data_dir = root / "app-data"
+            managed_photo = data_dir / "photos" / "shared.jpg"
+            managed_photo.parent.mkdir(parents=True)
+            managed_photo.write_bytes(b"managed-photo")
+            external_photo = root / "external.jpg"
+            external_photo.write_bytes(b"external-photo")
+            database = Database(data_dir / "verification.sqlite3")
+            first = database.create_person(
+                "First", "10", "A", managed_photo, b"first-template", ["00000001"]
+            )
+            second = database.create_person(
+                "Second", "10", "A", managed_photo, b"second-template", ["00000002"]
+            )
+            app = App.__new__(App)
+            app.settings = SimpleNamespace(data_dir=data_dir)
+            app.database = database
+
+            app._remove_managed_photo(managed_photo)
+            self.assertTrue(managed_photo.exists())
+
+            database.delete_person(first.id)
+            app._remove_managed_photo(managed_photo)
+            self.assertTrue(managed_photo.exists())
+
+            database.delete_person(second.id)
+            app._remove_managed_photo(managed_photo)
+            self.assertFalse(managed_photo.exists())
+
+            app._remove_managed_photo(external_photo)
+            self.assertTrue(external_photo.exists())
+
     def test_bulk_image_discovery_reads_all_grade_section_folders(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

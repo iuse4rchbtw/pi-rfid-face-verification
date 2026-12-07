@@ -166,6 +166,12 @@ class App:
         toolbar = ttk.Frame(self.people_page)
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         ttk.Label(toolbar, text="Registered people", font=("TkDefaultFont", 13, "bold")).pack(side="left")
+        ttk.Button(toolbar, text="Delete person", command=self._delete_selected).pack(
+            side="right", padx=(8, 0)
+        )
+        ttk.Button(toolbar, text="Edit details", command=self._edit_selected).pack(
+            side="right", padx=(8, 0)
+        )
         ttk.Button(toolbar, text="Re-enroll face", command=self._reenroll_selected).pack(
             side="right", padx=(8, 0)
         )
@@ -331,17 +337,130 @@ class App:
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
         dialog.bind("<Escape>", lambda _event: close_dialog())
 
-    def _reenroll_selected(self) -> None:
-        """Replace only the selected person's photo/template; their cards stay linked."""
+    def _selected_person(self) -> Person | None:
         selected = self.people_tree.selection()
         if not selected:
-            messagebox.showinfo("Select a person", "Choose a person to re-enroll first.", parent=self.root)
-            return
+            messagebox.showinfo("Select a person", "Choose a person first.", parent=self.root)
+            return None
         person_id = int(selected[0])
         person = self.database.get_person(person_id)
         if person is None:
             self._refresh()
             messagebox.showerror("Person not found", "Refresh the list and try again.", parent=self.root)
+        return person
+
+    def _edit_selected(self) -> None:
+        person = self._selected_person()
+        if person is None:
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"Edit {person.name}")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.grab_set()
+        body = ttk.Frame(dialog, padding=20)
+        body.grid(sticky="nsew")
+        body.columnconfigure(1, weight=1)
+
+        fields: dict[str, tk.StringVar] = {}
+        for row, key, label, value in (
+            (0, "name", "Full name", person.name),
+            (1, "grade", "Grade", person.grade),
+            (2, "section", "Section", person.section),
+        ):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=6)
+            fields[key] = tk.StringVar(value=value)
+            ttk.Entry(body, textvariable=fields[key], width=34).grid(
+                row=row, column=1, sticky="ew", pady=6
+            )
+
+        ttk.Label(
+            body,
+            text="To change this person's face photo, use Re-enroll face. Their RFID cards will stay linked.",
+            wraplength=390,
+            style="Subtitle.TLabel",
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 4))
+
+        actions = ttk.Frame(body)
+        actions.grid(row=4, column=0, columnspan=2, sticky="e", pady=(16, 0))
+
+        def close_dialog() -> None:
+            self.scan_callback = None
+            dialog.destroy()
+
+        def save_details() -> None:
+            try:
+                self.database.update_person_details(
+                    person.id,
+                    fields["name"].get(),
+                    fields["grade"].get(),
+                    fields["section"].get(),
+                )
+            except Exception as exc:
+                messagebox.showerror("Could not update person", str(exc), parent=dialog)
+                return
+            new_name = fields["name"].get().strip()
+            close_dialog()
+            self.status_var.set(f"Updated details for {new_name}.")
+            self._refresh()
+
+        # Keep scans from triggering verification while a modal edit is open.
+        self.scan_callback = lambda uid: self.status_var.set(
+            f"Ignored card scan {uid} while editing person details."
+        )
+        ttk.Button(actions, text="Cancel", command=close_dialog).pack(side="right", padx=(8, 0))
+        ttk.Button(actions, text="Save changes", command=save_details).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
+        dialog.bind("<Escape>", lambda _event: close_dialog())
+
+    def _delete_selected(self) -> None:
+        person = self._selected_person()
+        if person is None:
+            return
+        confirmed = messagebox.askyesno(
+            "Delete person",
+            f"Delete {person.name} from the registry? Their RFID cards will be unassigned. "
+            "Verification history will be retained without the person link.",
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+        try:
+            deleted = self.database.delete_person(person.id)
+        except Exception as exc:
+            messagebox.showerror("Could not delete person", str(exc), parent=self.root)
+            return
+        try:
+            self._remove_managed_photo(deleted.photo_path)
+        except Exception as exc:
+            messagebox.showwarning(
+                "Person deleted",
+                f"The person was deleted, but their local photo could not be removed: {exc}",
+                parent=self.root,
+            )
+        self.status_var.set(f"Deleted {person.name} and unassigned their cards.")
+        self._refresh()
+
+    def _remove_managed_photo(self, photo_path: Path) -> None:
+        """Remove an app-managed photo only when no remaining person references it."""
+        photos_dir = (self.settings.data_dir / "photos").resolve()
+        resolved_photo = photo_path.resolve()
+        try:
+            resolved_photo.relative_to(photos_dir)
+        except ValueError:
+            return
+        if any(
+            person.photo_path.resolve() == resolved_photo
+            for person in self.database.list_people()
+        ):
+            return
+        resolved_photo.unlink(missing_ok=True)
+
+    def _reenroll_selected(self) -> None:
+        """Replace only the selected person's photo/template; their cards stay linked."""
+        person = self._selected_person()
+        if person is None:
             return
         source = filedialog.askopenfilename(
             parent=self.root,

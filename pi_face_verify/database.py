@@ -195,6 +195,39 @@ class Database:
             ).fetchall()
         return self._person(row, tuple(card["uid"] for card in cards))
 
+    def update_person_details(
+        self,
+        person_id: int,
+        name: str,
+        grade: str,
+        section: str,
+    ) -> None:
+        values = [name.strip(), grade.strip(), section.strip()]
+        if not all(values):
+            raise ValueError("Name, grade, and section are required.")
+        with self.connection() as conn:
+            cursor = conn.execute(
+                """UPDATE people SET name = ?, grade = ?, section = ?
+                   WHERE id = ?""",
+                (*values, person_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Person no longer exists; refresh the people list.")
+
+    def delete_person(self, person_id: int) -> Person:
+        """Delete a person and their cards while retaining unlinked audit history."""
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM people WHERE id = ?", (person_id,)).fetchone()
+            if row is None:
+                raise ValueError("Person no longer exists; refresh the people list.")
+            cards = conn.execute(
+                "SELECT uid FROM cards WHERE person_id = ? ORDER BY uid",
+                (person_id,),
+            ).fetchall()
+            person = self._person(row, tuple(card["uid"] for card in cards))
+            conn.execute("DELETE FROM people WHERE id = ?", (person_id,))
+        return person
+
     def update_face_template(
         self,
         person_id: int,
