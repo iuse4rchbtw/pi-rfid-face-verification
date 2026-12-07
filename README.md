@@ -31,6 +31,8 @@ The CLI selects its reader from `PI_RFID_READER`, just like the GUI: `pn532` (th
 
 In the **People & cards** tab, register a person with name, grade, section, and a photo. Use one front-facing, well-lit photo with the face unobstructed and large in the frame; crop out other people and distant backgrounds. Large photos are resized for detection while the original is retained for embedding. When the register dialog opens, it takes over RFID scans: tap one or more cards and their UIDs are added to that person. The main-screen verification handler does not receive those taps. You can also type UIDs in the dialog. After saving or closing it, the main screen resumes handling card taps. Select a person and choose **Edit details** to change their name, grade, or section, or **Re-enroll face** to replace their photo and face template without changing their RFID cards. **Delete person** asks for confirmation, removes their card assignments, and retains verification history without the person link; app-managed photos are removed when no other person uses them.
 
+You can use the people list without a mouse: press **Alt+2** to focus it, use **Up/Down** to select a person, **Enter** or **F2** to edit details, and **Delete** to remove the selected person.
+
 Templates are tagged with a fingerprint of the configured face-model files. Existing databases are migrated automatically; templates created before this metadata existed are marked unknown and must be re-enrolled before they can be verified. Re-enrollment is also required after changing either model file. This avoids comparing embeddings made by incompatible model versions.
 
 ## Run the demo

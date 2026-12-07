@@ -172,6 +172,61 @@ class DatabaseTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_people_table_supports_keyboard_focus_and_row_selection(self) -> None:
+        class FakeTree:
+            def __init__(self) -> None:
+                self.items = ["1", "2", "3"]
+                self.focused = ""
+                self.selected: list[str] = []
+                self.seen: list[str] = []
+
+            def get_children(self) -> list[str]:
+                return self.items
+
+            def focus(self, item: str | None = None) -> str:
+                if item is not None:
+                    self.focused = item
+                return self.focused
+
+            def selection(self) -> tuple[str, ...]:
+                return tuple(self.selected)
+
+            def selection_set(self, item: str) -> None:
+                self.selected = [item]
+
+            def see(self, item: str) -> None:
+                self.seen.append(item)
+
+            def focus_set(self) -> None:
+                return
+
+        class FakeNotebook:
+            def __init__(self) -> None:
+                self.selected = None
+
+            def select(self, page: object) -> None:
+                self.selected = page
+
+        class Status:
+            def set(self, _value: str) -> None:
+                return
+
+        app = App.__new__(App)
+        app.people_tree = FakeTree()
+        app.people_page = object()
+        app.notebook = FakeNotebook()
+        app.status_var = Status()
+
+        self.assertEqual(app._focus_people_table(), "break")
+        self.assertIs(app.notebook.selected, app.people_page)
+        self.assertEqual(app.people_tree.selection(), ("1",))
+        app._move_person_selection(1)
+        self.assertEqual(app.people_tree.selection(), ("2",))
+        app._move_person_selection(-1)
+        self.assertEqual(app.people_tree.selection(), ("1",))
+        app._move_person_selection(-1)
+        self.assertEqual(app.people_tree.selection(), ("1",))
+
     def test_managed_photo_cleanup_preserves_shared_and_external_photos(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

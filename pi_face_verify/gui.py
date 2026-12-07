@@ -68,6 +68,7 @@ class App:
         self._build_ui()
         self._create_status_window()
         self.root.bind("<F12>", lambda _event: self._show_kiosk_window())
+        self.root.bind("<Alt-Key-2>", lambda _event: self._focus_people_table())
         self._refresh()
         # This is the only reader thread. It stays ready while the UI is open; the Tk
         # thread decides whether each UID belongs to registration or verification.
@@ -181,6 +182,7 @@ class App:
             columns=("name", "grade", "section", "cards"),
             show="headings",
             height=14,
+            takefocus=True,
         )
         for key, title, width in (
             ("name", "Name", 260),
@@ -191,6 +193,46 @@ class App:
             self.people_tree.heading(key, text=title)
             self.people_tree.column(key, width=width, anchor="w")
         self.people_tree.grid(row=1, column=0, sticky="nsew")
+        self.people_tree.bind("<Up>", lambda _event: self._move_person_selection(-1))
+        self.people_tree.bind("<Down>", lambda _event: self._move_person_selection(1))
+        self.people_tree.bind("<Return>", lambda _event: self._edit_selected())
+        self.people_tree.bind("<F2>", lambda _event: self._edit_selected())
+        self.people_tree.bind("<Delete>", lambda _event: self._delete_selected())
+        ttk.Label(
+            self.people_page,
+            text="Keyboard: Alt+2 focuses this list; Up/Down select, Enter/F2 edit, Delete removes.",
+            style="Subtitle.TLabel",
+        ).grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+    def _focus_people_table(self) -> str:
+        self.notebook.select(self.people_page)
+        people = self.people_tree.get_children()
+        if people:
+            selected = self.people_tree.selection()
+            current = selected[0] if selected else people[0]
+            self.people_tree.focus(current)
+            self.people_tree.selection_set(current)
+            self.people_tree.see(current)
+        self.people_tree.focus_set()
+        self.status_var.set("People list focused. Use Up/Down to select a person.")
+        return "break"
+
+    def _move_person_selection(self, direction: int) -> str:
+        people = self.people_tree.get_children()
+        if not people:
+            return "break"
+        focused = self.people_tree.focus()
+        selected = self.people_tree.selection()
+        current = focused if focused in people else selected[0] if selected else None
+        if current not in people:
+            index = 0 if direction > 0 else len(people) - 1
+        else:
+            index = max(0, min(len(people) - 1, people.index(current) + direction))
+        target = people[index]
+        self.people_tree.focus(target)
+        self.people_tree.selection_set(target)
+        self.people_tree.see(target)
+        return "break"
 
     def _refresh(self) -> None:
         people, cards, attempts = self.database.counts()
