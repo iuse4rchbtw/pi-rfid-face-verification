@@ -19,6 +19,7 @@ pi = [
 
 [project.scripts]
 pi-face-verify = "pi_face_verify.app:main"
+pi-face-mass-enroll = "pi_face_verify.mass_enroll:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

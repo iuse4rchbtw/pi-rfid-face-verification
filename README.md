@@ -17,6 +17,18 @@ The app opens one persistent, full-screen user-facing display. It shows **Waitin
 
 The recent activity table includes verification latency in milliseconds. This measures the elapsed time for a known card's face-verification attempt, including camera startup/shutdown; unknown cards have no face-verification latency. Existing event history is migrated automatically and keeps a blank latency because its duration was not recorded.
 
+## Bulk-register a directory of faces
+
+For a folder tree organized as `parent/grade/section/image`, use the separate CLI tool to enroll many people in one run. Each image filename must start with a class number followed by the person's last name; the class number is ignored. For example, `12/ABAD/B01 DELA CRUZ.png` becomes grade `12`, section `ABAD`, name `DELA CRUZ`. Each prepared image is assigned one RFID card tap, and the CLI advances to the next image:
+
+```bash
+python -m pi_face_verify.mass_enroll /path/to/parent
+```
+
+It prepares face templates first and skips unreadable files or photos without exactly one detectable face. Then it continuously waits for the next PN532 card; type `skip` to move past a person or `quit` to stop. If a tapped card is already assigned, remove it and tap a different card. Photos are copied into the app's local `data/photos/` directory, and new people use the same SQLite database as the GUI.
+
+The CLI selects its reader from `PI_RFID_READER`, just like the GUI: `pn532` (the default) waits for physical PN532 I2C card taps, while `mock` accepts a typed UID at the terminal for each image. Set `PI_FACE_ENGINE=demo` only for exact-image workflow testing, not real face matching.
+
 In the **People & cards** tab, register a person with name, grade, section, and a photo. Use one front-facing, well-lit photo with the face unobstructed and large in the frame; crop out other people and distant backgrounds. Large photos are resized for detection while the original is retained for embedding. When the register dialog opens, it takes over RFID scans: tap one or more cards and their UIDs are added to that person. The main-screen verification handler does not receive those taps. You can also type UIDs in the dialog. After saving or closing it, the main screen resumes handling card taps. Select a person and choose **Re-enroll face** to replace their photo and face template without changing their RFID cards.
 
 Templates are tagged with a fingerprint of the configured face-model files. Existing databases are migrated automatically; templates created before this metadata existed are marked unknown and must be re-enrolled before they can be verified. Re-enrollment is also required after changing either model file. This avoids comparing embeddings made by incompatible model versions.

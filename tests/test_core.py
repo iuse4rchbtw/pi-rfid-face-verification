@@ -1,9 +1,11 @@
+import io
 import os
 import sqlite3
 import tempfile
 import threading
 import unittest
 from collections import deque
+from contextlib import redirect_stderr, redirect_stdout
 from types import ModuleType, SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +20,12 @@ from pi_face_verify.faces import (
 )
 from pi_face_verify.gui import App
 from pi_face_verify.hardware import MockRFIDReader, PN532Reader
+from pi_face_verify.mass_enroll import (
+    _command_action,
+    _make_reader,
+    discover_images,
+    register_directory,
+)
 from pi_face_verify.models import FaceMatch
 
 
@@ -124,6 +132,74 @@ class DatabaseTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_bulk_image_discovery_reads_all_grade_section_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "12" / "ABAD" / "B01 DELA CRUZ.png"
+            second = root / "11" / "SANTOS" / "C07 REYES.jpg"
+            malformed = root / "12" / "ABAD" / "NO_CLASS_NUMBER.jpeg"
+            ignored = root / "12" / "ABAD" / "notes.txt"
+            nested = root / "12" / "ABAD" / "archive" / "B02 NESTED.png"
+            for path in (first, second, malformed, ignored, nested):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+
+            records, issues = discover_images(root)
+
+        self.assertEqual(
+            [(record.grade, record.section, record.last_name) for record in records],
+            [("11", "SANTOS", "REYES"), ("12", "ABAD", "DELA CRUZ")],
+        )
+        self.assertEqual(len(issues), 1)
+        self.assertIn("class number", issues[0])
+
+    def test_mock_mass_enrollment_accepts_uids_and_skip_controls(self) -> None:
+        self.assertEqual(_command_action("uid 04:a1:02:ff", True), ("uid", "04A102FF"))
+        self.assertEqual(_command_action("skip", True), ("skip", None))
+        self.assertEqual(_command_action("quit", False), ("quit", None))
+        self.assertEqual(_command_action("04A102FF", False), ("invalid", None))
+
+    def test_bulk_enrollment_registers_each_face_from_mock_uid_input(self) -> None:
+        class FakeFaceEngine:
+            template_id = "fixture-model"
+
+            def enroll(self, _path: Path) -> bytes:
+                return b"fixture-template"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photo = root / "12" / "ABAD" / "B01 DELA CRUZ.png"
+            photo.parent.mkdir(parents=True)
+            photo.write_bytes(b"fixture-photo")
+            data_dir = root / "app-data"
+            database = Database(data_dir / "verification.sqlite3")
+            settings = SimpleNamespace(rfid_reader="mock", data_dir=data_dir)
+            reader = MockRFIDReader()
+
+            with (
+                patch("pi_face_verify.mass_enroll._read_terminal_commands"),
+                patch(
+                    "pi_face_verify.mass_enroll._wait_for_card",
+                    return_value=("uid", "04A102FF", 1.0),
+                ),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                result = register_directory(
+                    root,
+                    settings,
+                    database,
+                    reader,
+                    FakeFaceEngine(),
+                )
+
+            person = database.find_person_by_card("04A102FF")
+            self.assertEqual(result, 0)
+            self.assertIsNotNone(person)
+            self.assertEqual((person.grade, person.section, person.name), ("12", "ABAD", "DELA CRUZ"))
+            self.assertEqual(person.face_template, b"fixture-template")
+            self.assertTrue(person.photo_path.is_file())
+
     def test_idle_status_resets_the_existing_window_instead_of_closing_it(self) -> None:
         class FakeWindow:
             def __init__(self) -> None:
@@ -420,6 +496,18 @@ class AdapterTests(unittest.TestCase):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_mass_enrollment_reader_follows_pi_rfid_reader(self) -> None:
+        root = Path(tempfile.gettempdir())
+        with patch.dict(os.environ, {"PI_RFID_READER": "mock"}, clear=True):
+            mock_settings = Settings.from_env(root)
+        self.assertIsInstance(_make_reader(mock_settings), MockRFIDReader)
+
+        with patch.dict(os.environ, {"PI_RFID_READER": "pn532"}, clear=True):
+            pn532_settings = Settings.from_env(root)
+        with patch("pi_face_verify.mass_enroll.PN532Reader") as pn532_reader:
+            _make_reader(pn532_settings)
+        pn532_reader.assert_called_once_with(0x24, "D12", "D6")
+
     def test_normal_startup_defaults_to_production_adapters(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
