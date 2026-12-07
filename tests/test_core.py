@@ -124,6 +124,114 @@ class DatabaseTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_idle_status_resets_the_existing_window_instead_of_closing_it(self) -> None:
+        class FakeWindow:
+            def __init__(self) -> None:
+                self.deiconified = False
+                self.attributes_set: list[tuple[str, bool]] = []
+                self.withdrawn = False
+
+            def deiconify(self) -> None:
+                self.deiconified = True
+
+            def withdraw(self) -> None:
+                self.withdrawn = True
+
+            def attributes(self, key: str, value: bool) -> None:
+                self.attributes_set.append((key, value))
+
+            def lift(self) -> None:
+                return
+
+            def focus_force(self) -> None:
+                return
+
+        class FakeWidget:
+            def __init__(self) -> None:
+                self.options: dict[str, object] = {}
+                self.hidden = False
+
+            def configure(self, **kwargs: object) -> None:
+                self.options.update(kwargs)
+
+            def place_forget(self) -> None:
+                self.hidden = True
+
+        class FakeRoot:
+            @staticmethod
+            def winfo_screenwidth() -> int:
+                return 1280
+
+            @staticmethod
+            def winfo_screenheight() -> int:
+                return 720
+
+            def withdraw(self) -> None:
+                self.withdrawn = True
+
+            def deiconify(self) -> None:
+                self.deiconified = True
+
+            def lift(self) -> None:
+                return
+
+            def focus_force(self) -> None:
+                return
+
+        app = App.__new__(App)
+        app.root = FakeRoot()
+        app.preview_window = FakeWindow()
+        app.preview_label = FakeWidget()
+        app.preview_identity = FakeWidget()
+        app.preview_result = FakeWidget()
+        app.preview_cancel_button = FakeWidget()
+        app.preview_image = object()
+        app.display_mode = "result"
+
+        app._reset_display_to_idle()
+
+        self.assertEqual(app.display_mode, "idle")
+        self.assertEqual(app.preview_label.options["text"], "Waiting for card scan...")
+        self.assertTrue(app.preview_window.deiconified)
+        self.assertTrue(app.root.withdrawn)
+        self.assertEqual(app.preview_size, (1280, 720))
+        self.assertIsNone(app.preview_image)
+
+    def test_f12_switches_between_mutually_exclusive_windows(self) -> None:
+        class FakeWindow:
+            def __init__(self) -> None:
+                self.visible = True
+
+            def withdraw(self) -> None:
+                self.visible = False
+
+            def deiconify(self) -> None:
+                self.visible = True
+
+            def attributes(self, _key: str, _value: bool) -> None:
+                return
+
+            def lift(self) -> None:
+                return
+
+            def focus_force(self) -> None:
+                return
+
+        class FakeRoot(FakeWindow):
+            pass
+
+        app = App.__new__(App)
+        app.root = FakeRoot()
+        app.preview_window = FakeWindow()
+
+        app._show_admin_window()
+        self.assertTrue(app.root.visible)
+        self.assertFalse(app.preview_window.visible)
+
+        app._show_kiosk_window()
+        self.assertFalse(app.root.visible)
+        self.assertTrue(app.preview_window.visible)
+
     def test_scans_during_verification_are_queued_not_dropped(self) -> None:
         class Status:
             value = ""

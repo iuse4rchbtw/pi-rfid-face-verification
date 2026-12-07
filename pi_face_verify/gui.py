@@ -51,11 +51,14 @@ class App:
         self.verification_in_progress = False
         self.verification_cancel: threading.Event | None = None
         self.preview_window: tk.Toplevel | None = None
-        self.preview_label: ttk.Label | None = None
+        self.preview_label: tk.Label | None = None
         self.preview_image: tk.PhotoImage | None = None
         self.preview_identity: tk.Label | None = None
         self.preview_result: tk.Label | None = None
+        self.preview_cancel_button: ttk.Button | None = None
         self.preview_size = (0, 0)
+        self.display_mode = "idle"
+        self.active_surface = "admin"
         self.result_flash_after: str | None = None
         self.pending_uids: deque[str] = deque()
         self.last_uid: str | None = None
@@ -63,6 +66,8 @@ class App:
         self.status_var = tk.StringVar(value="Ready")
         self._configure_window()
         self._build_ui()
+        self._create_status_window()
+        self.root.bind("<F12>", lambda _event: self._show_kiosk_window())
         self._refresh()
         # This is the only reader thread. It stays ready while the UI is open; the Tk
         # thread decides whether each UID belongs to registration or verification.
@@ -422,7 +427,7 @@ class App:
             elif kind == "camera_status":
                 self.status_var.set(str(payload))
             elif kind == "camera_frame":
-                if self.preview_label is not None and self.preview_window is not None:
+                if self.display_mode == "verifying" and self.preview_label is not None:
                     self.preview_image = tk.PhotoImage(data=payload, format="png")
                     self.preview_label.configure(image=self.preview_image, text="")
             elif kind == "result":
@@ -467,6 +472,7 @@ class App:
             self.database.record_verification(uid, None, False, None, "Unregistered card")
             self.status_var.set(f"Access denied — unregistered card {uid}.")
             self._refresh()
+            self._show_access_result("ACCESS DENIED", "Unregistered card", "#b42318")
             return
         if person.face_model_id != self.face_engine.template_id:
             detail = (
@@ -476,6 +482,11 @@ class App:
             self.database.record_verification(uid, person.id, False, None, detail)
             self.status_var.set(f"Cannot verify {person.name}: {detail}")
             self._refresh()
+            self._show_access_result(
+                "ACCESS DENIED",
+                f"{person.name} — face template needs re-enrollment",
+                "#b42318",
+            )
             return
 
         self.verification_in_progress = True
@@ -490,10 +501,13 @@ class App:
                 self.verification_in_progress = False
                 self.status_var.set(f"Verification cancelled for {person.name}.")
                 self._refresh()
+                self._reset_display_to_idle()
+                self._start_next_pending()
                 return
             image: Any = Path(selected)
             capture_in_worker = False
             preview_size = None
+            self._show_verification_status(person)
         else:
             image = None
             capture_in_worker = True
@@ -605,31 +619,17 @@ class App:
                 f"Access denied — face did not match {person.name} ({latency_ms:.0f} ms)."
             )
         cancelled = error == "Camera verification was cancelled."
-        if self.preview_window is not None and not cancelled:
+        if not cancelled:
             # Keep the full-screen result visible briefly without sleeping or
             # entering a nested modal loop, so RFID events continue to be drained.
             result_text = "ACCESS GRANTED" if success and not error else "ACCESS DENIED"
             result_color = "#167d3e" if success and not error else "#b42318"
-            if self.preview_result is not None:
-                self.preview_result.configure(
-                    text=result_text,
-                    bg=result_color,
-                    fg="white",
-                )
-                self.preview_result.place(relx=0.5, rely=0.5, anchor="center")
-            if self.preview_identity is not None:
-                self.preview_identity.configure(
-                    text=f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
-                )
-            if error and self.preview_result is not None:
-                self.preview_result.configure(
-                    text=f"ACCESS DENIED\n{error}",
-                    font=("TkDefaultFont", 20, "bold"),
-                )
-            # Tk's event loop continues draining RFID events during this brief flash.
-            self.result_flash_after = self.root.after(1400, self._finish_result_flash)
+            info = f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
+            if error:
+                info = f"{info}\n{error}"
+            self._show_access_result(result_text, info, result_color)
         else:
-            self._close_camera_preview(cancel=False)
+            self._reset_display_to_idle()
             self._start_next_pending()
 
     @staticmethod
@@ -664,50 +664,143 @@ class App:
             raise RuntimeError("Could not encode a camera preview frame.")
         return base64.b64encode(buffer).decode("ascii")
 
-    def _open_camera_preview(self, person: Person) -> tuple[int, int]:
-        """Display a full-screen live feed and the card owner's details."""
-        self._close_camera_preview(cancel=False)
+    def _create_status_window(self) -> None:
+        """Create the kiosk display once; later states update these same widgets."""
         window = tk.Toplevel(self.root)
-        window.title(f"Camera — verifying {person.name}")
+        window.title("RFID access status")
         window.configure(bg="black")
-        # A separate fullscreen window leaves the main Tk event loop alive to
-        # process scanner events and update the live image during face inference.
         window.attributes("-fullscreen", True)
         self.preview_size = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
-        self.preview_label = ttk.Label(window, text="Starting camera…", anchor="center")
+        # A separate fullscreen window keeps kiosk feedback visible without
+        # replacing or blocking the administrative application window.
+        self.preview_label = tk.Label(
+            window,
+            text="Waiting for card scan...",
+            font=("TkDefaultFont", 36, "bold"),
+            bg="black",
+            fg="white",
+            anchor="center",
+        )
         self.preview_label.pack(fill="both", expand=True)
         self.preview_identity = tk.Label(
             window,
-            text=f"{person.name}  |  Grade {person.grade}  |  Section {person.section}",
+            text="",
             font=("TkDefaultFont", 24, "bold"),
             bg="#111111",
             fg="white",
             padx=24,
             pady=16,
         )
-        self.preview_identity.place(relx=0.5, rely=0.04, anchor="n")
         self.preview_result = tk.Label(
             window,
             font=("TkDefaultFont", 34, "bold"),
             padx=30,
             pady=18,
         )
-        cancel_button = ttk.Button(
+        self.preview_cancel_button = ttk.Button(
             window, text="Cancel verification", command=lambda: self._cancel_camera_preview()
         )
-        cancel_button.place(relx=0.99, rely=0.02, anchor="ne")
         self.preview_window = window
-        window.bind("<Escape>", lambda _event: self._cancel_camera_preview())
+        window.protocol("WM_DELETE_WINDOW", self._show_admin_window)
+        window.bind("<F12>", lambda _event: self._show_admin_window())
+        window.bind("<Escape>", lambda _event: self._handle_display_escape())
+        self._reset_display_to_idle()
+
+    def _show_admin_window(self) -> None:
+        """Switch to admin controls while keeping the kiosk window withdrawn."""
+        if self.preview_window is not None:
+            self.preview_window.withdraw()
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        self.active_surface = "admin"
+
+    def _show_kiosk_window(self) -> None:
+        """Switch to the user-facing screen without leaving admin visible behind it."""
+        # Withdraw the current surface before showing the other so only one app
+        # window is visible at a time, including on window managers without stacking.
+        self.root.withdraw()
+        if self.preview_window is not None:
+            self.preview_window.deiconify()
+            self.preview_window.attributes("-fullscreen", True)
+            self.preview_window.lift()
+            self.preview_window.focus_force()
+        self.active_surface = "kiosk"
+
+    def _open_camera_preview(self, person: Person) -> tuple[int, int]:
+        """Switch the persistent kiosk window to a full-screen live camera feed."""
+        self.display_mode = "verifying"
+        self.preview_size = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        self.preview_image = None
+        self._show_kiosk_window()
+        if self.preview_label is not None:
+            self.preview_label.configure(image="", text="Starting camera…", font=("TkDefaultFont", 24))
+        if self.preview_identity is not None:
+            self.preview_identity.configure(
+                text=f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
+            )
+            self.preview_identity.place(relx=0.5, rely=0.04, anchor="n")
+        if self.preview_result is not None:
+            self.preview_result.place_forget()
+        if self.preview_cancel_button is not None:
+            self.preview_cancel_button.place(relx=0.99, rely=0.02, anchor="ne")
         return self.preview_size
+
+    def _show_verification_status(self, person: Person) -> None:
+        """Show identity and progress in the kiosk window when using file input."""
+        self.display_mode = "verifying"
+        self._show_kiosk_window()
+        if self.preview_label is not None:
+            self.preview_label.configure(
+                image="",
+                text="Verifying face...",
+                font=("TkDefaultFont", 36, "bold"),
+            )
+        if self.preview_identity is not None:
+            self.preview_identity.configure(
+                text=f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
+            )
+            self.preview_identity.place(relx=0.5, rely=0.04, anchor="n")
+        if self.preview_result is not None:
+            self.preview_result.place_forget()
+        if self.preview_cancel_button is not None:
+            self.preview_cancel_button.place_forget()
+
+    def _show_access_result(self, title: str, details: str, color: str) -> None:
+        """Reuse the kiosk display for a brief result, then return it to idle."""
+        self.display_mode = "result"
+        self._show_kiosk_window()
+        if self.preview_label is not None:
+            # Keep the most recent camera frame underneath the access banner.
+            self.preview_label.configure(text="")
+        if self.preview_identity is not None:
+            self.preview_identity.configure(text=details)
+            self.preview_identity.place(relx=0.5, rely=0.04, anchor="n")
+        if self.preview_result is not None:
+            self.preview_result.configure(text=title, bg=color, fg="white")
+            self.preview_result.place(relx=0.5, rely=0.5, anchor="center")
+        if self.preview_cancel_button is not None:
+            self.preview_cancel_button.place_forget()
+        # Replace an earlier result timer if another immediately-detectable scan
+        # arrives; every state uses this one existing window.
+        if self.result_flash_after is not None:
+            self.root.after_cancel(self.result_flash_after)
+        self.result_flash_after = self.root.after(1400, self._finish_result_flash)
 
     def _cancel_camera_preview(self) -> None:
         # Closing the visual window signals the worker to stop at its next safe
         # cancellation check; the worker still records the denied attempt.
         self._close_camera_preview(cancel=True)
 
+    def _handle_display_escape(self) -> None:
+        if self.display_mode == "verifying":
+            self._cancel_camera_preview()
+        elif self.display_mode == "result":
+            self._finish_result_flash()
+
     def _finish_result_flash(self) -> None:
         self.result_flash_after = None
-        self._close_camera_preview(cancel=False)
+        self._reset_display_to_idle()
         self._start_next_pending()
 
     def _start_next_pending(self) -> None:
@@ -722,18 +815,31 @@ class App:
             if self.result_flash_after is not None:
                 return
 
+    def _reset_display_to_idle(self) -> None:
+        """Restore the persistent fullscreen kiosk window to its waiting message."""
+        self.display_mode = "idle"
+        self.preview_image = None
+        self._show_kiosk_window()
+        if self.preview_label is not None:
+            self.preview_label.configure(
+                image="",
+                text="Waiting for card scan...",
+                font=("TkDefaultFont", 36, "bold"),
+                bg="black",
+                fg="white",
+            )
+        if self.preview_identity is not None:
+            self.preview_identity.place_forget()
+        if self.preview_result is not None:
+            self.preview_result.place_forget()
+        if self.preview_cancel_button is not None:
+            self.preview_cancel_button.place_forget()
+        self.preview_size = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+
     def _close_camera_preview(self, cancel: bool) -> None:
         if cancel and self.verification_cancel is not None:
             self.verification_cancel.set()
-        window = self.preview_window
-        self.preview_window = None
-        self.preview_label = None
-        self.preview_identity = None
-        self.preview_result = None
-        self.preview_image = None
-        self.preview_size = (0, 0)
-        if window is not None and window.winfo_exists():
-            window.destroy()
+        self._reset_display_to_idle()
 
     def _close(self) -> None:
         self.stop_scanner.set()
