@@ -8,6 +8,7 @@ from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
 from types import ModuleType, SimpleNamespace
 from pathlib import Path
+from typing import Callable
 from unittest.mock import patch
 
 from pi_face_verify.config import Settings
@@ -409,7 +410,14 @@ class AdapterTests(unittest.TestCase):
             def place_forget(self) -> None:
                 self.hidden = True
 
+            def place(self, **_kwargs: object) -> None:
+                self.hidden = False
+
         class FakeRoot:
+            def __init__(self) -> None:
+                self.withdrawn = False
+                self.deiconified = True
+
             @staticmethod
             def winfo_screenwidth() -> int:
                 return 1280
@@ -420,9 +428,11 @@ class AdapterTests(unittest.TestCase):
 
             def withdraw(self) -> None:
                 self.withdrawn = True
+                self.deiconified = False
 
             def deiconify(self) -> None:
                 self.deiconified = True
+                self.withdrawn = False
 
             def lift(self) -> None:
                 return
@@ -430,24 +440,49 @@ class AdapterTests(unittest.TestCase):
             def focus_force(self) -> None:
                 return
 
+            def after(self, _delay: int, _callback: Callable[[], None]) -> str:
+                return "result-flash"
+
+            def after_cancel(self, _callback_id: str) -> None:
+                return
+
         app = App.__new__(App)
         app.root = FakeRoot()
         app.preview_window = FakeWindow()
+        app.preview_window.withdrawn = True
         app.preview_label = FakeWidget()
         app.preview_identity = FakeWidget()
         app.preview_result = FakeWidget()
         app.preview_cancel_button = FakeWidget()
         app.preview_image = object()
         app.display_mode = "result"
+        app.active_surface = "admin"
+        app.result_flash_after = None
 
         app._reset_display_to_idle()
 
         self.assertEqual(app.display_mode, "idle")
         self.assertEqual(app.preview_label.options["text"], "Waiting for card scan...")
-        self.assertTrue(app.preview_window.deiconified)
-        self.assertTrue(app.root.withdrawn)
+        self.assertFalse(app.preview_window.deiconified)
+        self.assertFalse(app.root.withdrawn)
+        self.assertEqual(app.active_surface, "admin")
         self.assertEqual(app.preview_size, (1280, 720))
         self.assertIsNone(app.preview_image)
+
+        person = SimpleNamespace(name="Ada", grade="10", section="A")
+        app._open_camera_preview(person)
+        app._show_verification_status(person)
+        app._show_access_result("ACCESS GRANTED", "Ada", "#167d3e")
+        app._reset_display_to_idle()
+        self.assertFalse(app.preview_window.deiconified)
+        self.assertFalse(app.root.withdrawn)
+        self.assertEqual(app.active_surface, "admin")
+
+        app._show_kiosk_window()
+        app._reset_display_to_idle()
+        self.assertTrue(app.preview_window.deiconified)
+        self.assertTrue(app.root.withdrawn)
+        self.assertEqual(app.active_surface, "kiosk")
 
     def test_f12_switches_between_mutually_exclusive_windows(self) -> None:
         class FakeWindow:

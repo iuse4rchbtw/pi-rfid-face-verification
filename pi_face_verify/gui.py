@@ -874,6 +874,7 @@ class App:
         window.bind("<F12>", lambda _event: self._show_admin_window())
         window.bind("<Escape>", lambda _event: self._handle_display_escape())
         self._reset_display_to_idle()
+        self._show_kiosk_window()
 
     def _show_admin_window(self) -> None:
         """Switch to admin controls while keeping the kiosk window withdrawn."""
@@ -897,11 +898,10 @@ class App:
         self.active_surface = "kiosk"
 
     def _open_camera_preview(self, person: Person) -> tuple[int, int]:
-        """Switch the persistent kiosk window to a full-screen live camera feed."""
+        """Update the kiosk camera view without changing which app window is visible."""
         self.display_mode = "verifying"
         self.preview_size = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         self.preview_image = None
-        self._show_kiosk_window()
         if self.preview_label is not None:
             self.preview_label.configure(image="", text="Starting camera…", font=("TkDefaultFont", 24))
         if self.preview_identity is not None:
@@ -916,9 +916,8 @@ class App:
         return self.preview_size
 
     def _show_verification_status(self, person: Person) -> None:
-        """Show identity and progress in the kiosk window when using file input."""
+        """Update kiosk verification text without changing the visible app window."""
         self.display_mode = "verifying"
-        self._show_kiosk_window()
         if self.preview_label is not None:
             self.preview_label.configure(
                 image="",
@@ -936,9 +935,8 @@ class App:
             self.preview_cancel_button.place_forget()
 
     def _show_access_result(self, title: str, details: str, color: str) -> None:
-        """Reuse the kiosk display for a brief result, then return it to idle."""
+        """Update kiosk result content without changing the visible app window."""
         self.display_mode = "result"
-        self._show_kiosk_window()
         if self.preview_label is not None:
             # Keep the most recent camera frame underneath the access banner.
             self.preview_label.configure(text="")
@@ -985,10 +983,9 @@ class App:
                 return
 
     def _reset_display_to_idle(self) -> None:
-        """Restore the persistent fullscreen kiosk window to its waiting message."""
+        """Reset kiosk content without switching away from the currently visible window."""
         self.display_mode = "idle"
         self.preview_image = None
-        self._show_kiosk_window()
         if self.preview_label is not None:
             self.preview_label.configure(
                 image="",
