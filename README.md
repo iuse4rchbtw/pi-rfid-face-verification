@@ -17,6 +17,8 @@ The app opens one persistent, full-screen user-facing display. It shows **Waitin
 
 The recent activity table displays all verification events and includes latency in milliseconds. This measures the elapsed time for a known card's face-verification attempt, including camera startup/shutdown; unknown cards have no face-verification latency. Scroll the table to see older events. Existing event history is migrated automatically and keeps a blank latency because its duration was not recorded.
 
+The **Attendance** tab records a local-time **IN** or **OUT** only after successful card and face verification. Events alternate per person per date, beginning with IN. The report includes all enrolled people for the selected date, even with no scans, and shows first IN, final OUT, lateness, and pending or overdue checkout. A first IN strictly after **07:05:00** is late; exactly 07:05:00 is on time. An unmatched IN is flagged overdue at **18:00**; the report loads on startup and refreshes every minute while open.
+
 ## Bulk-register a directory of faces
 
 For a folder tree organized as `parent/grade/section/image`, use the separate CLI tool to enroll many people in one run. Each image filename must start with a class number followed by the person's last name; the class number is ignored. For example, `12/ABAD/B01 DELA CRUZ.png` becomes grade `12`, section `ABAD`, name `DELA CRUZ`. Each prepared image is assigned one RFID card tap, and the CLI advances to the next image:

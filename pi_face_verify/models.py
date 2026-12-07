@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -25,6 +26,18 @@ class FaceMatch:
 
     matched: bool
     score: float
+
+
+@dataclass(frozen=True)
+class DailyAttendance:
+    """Attendance summary for one enrolled person on one local calendar day."""
+
+    person: Person
+    first_in: datetime | None
+    final_out: datetime | None
+    late: bool
+    unmatched_in: bool
+    overdue: bool
 
 
 class RFIDReader(Protocol):

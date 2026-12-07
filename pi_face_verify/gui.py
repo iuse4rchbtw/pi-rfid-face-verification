@@ -8,6 +8,7 @@ import time
 import uuid
 import tkinter as tk
 from collections import deque
+from datetime import date, datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
@@ -65,12 +66,18 @@ class App:
         self.last_uid: str | None = None
         self.last_uid_at = 0.0
         self.status_var = tk.StringVar(value="Ready")
+        self.attendance_date_var = tk.StringVar(
+            value=datetime.now().astimezone().date().isoformat()
+        )
+        self.attendance_alert_var = tk.StringVar(value="")
+        self.attendance_refresh_after: str | None = None
         self._configure_window()
         self._build_ui()
         self._create_status_window()
         self.root.bind("<F12>", lambda _event: self._show_kiosk_window())
         self.root.bind("<Alt-Key-2>", lambda _event: self._focus_people_table())
         self._refresh()
+        self._refresh_attendance()
         # This is the only reader thread. It stays ready while the UI is open; the Tk
         # thread decides whether each UID belongs to registration or verification.
         self.scanner_thread = threading.Thread(target=self._scanner_loop, daemon=True)
@@ -88,6 +95,11 @@ class App:
         style.configure("Title.TLabel", font=("TkDefaultFont", 20, "bold"))
         style.configure("Subtitle.TLabel", foreground="#536170")
         style.configure("Status.TLabel", font=("TkDefaultFont", 11, "bold"))
+        style.configure(
+            "AttendanceAlert.TLabel",
+            foreground="#a02f2f",
+            font=("TkDefaultFont", 11, "bold"),
+        )
         style.configure("Treeview", rowheight=30)
         style.configure("Treeview.Heading", font=("TkDefaultFont", 10, "bold"))
 
@@ -111,10 +123,13 @@ class App:
         self.notebook.pack(fill="both", expand=True)
         self.overview = ttk.Frame(self.notebook, padding=18)
         self.people_page = ttk.Frame(self.notebook, padding=18)
+        self.attendance_page = ttk.Frame(self.notebook, padding=18)
         self.notebook.add(self.overview, text="Overview")
         self.notebook.add(self.people_page, text="People & cards")
+        self.notebook.add(self.attendance_page, text="Attendance")
         self._build_overview()
         self._build_people_page()
+        self._build_attendance_page()
 
         footer = ttk.Frame(shell)
         footer.pack(fill="x", pady=(14, 0))
@@ -218,6 +233,120 @@ class App:
             text="Keyboard: Alt+2 focuses this list; Up/Down select, Enter/F2 edit, Delete removes.",
             style="Subtitle.TLabel",
         ).grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+    def _build_attendance_page(self) -> None:
+        self.attendance_page.columnconfigure(0, weight=1)
+        self.attendance_page.rowconfigure(2, weight=1)
+        controls = ttk.Frame(self.attendance_page)
+        controls.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(controls, text="Attendance date (YYYY-MM-DD)").pack(side="left")
+        date_entry = ttk.Entry(controls, textvariable=self.attendance_date_var, width=14)
+        date_entry.pack(side="left", padx=(8, 10))
+        date_entry.bind("<Return>", lambda _event: self._refresh_attendance())
+        ttk.Button(controls, text="Refresh", command=self._refresh_attendance).pack(side="left")
+
+        ttk.Label(
+            self.attendance_page,
+            textvariable=self.attendance_alert_var,
+            style="AttendanceAlert.TLabel",
+            wraplength=900,
+            justify="left",
+        ).grid(row=1, column=0, sticky="ew", pady=(0, 10))
+
+        self.attendance_tree = ttk.Treeview(
+            self.attendance_page,
+            columns=("name", "grade", "section", "first_in", "final_out", "late", "status"),
+            show="headings",
+            height=14,
+        )
+        for key, title, width in (
+            ("name", "Name", 220),
+            ("grade", "Grade", 90),
+            ("section", "Section", 120),
+            ("first_in", "First IN", 110),
+            ("final_out", "Final OUT", 110),
+            ("late", "Late", 85),
+            ("status", "Attendance status", 220),
+        ):
+            self.attendance_tree.heading(key, text=title)
+            self.attendance_tree.column(key, width=width, anchor="w")
+        self.attendance_tree.grid(row=2, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(
+            self.attendance_page,
+            orient="vertical",
+            command=self.attendance_tree.yview,
+        )
+        scrollbar.grid(row=2, column=1, sticky="ns")
+        self.attendance_tree.configure(yscrollcommand=scrollbar.set)
+
+    def _refresh_attendance(self) -> None:
+        if self.attendance_refresh_after is not None:
+            self.root.after_cancel(self.attendance_refresh_after)
+            self.attendance_refresh_after = None
+        try:
+            attendance_date = date.fromisoformat(self.attendance_date_var.get().strip())
+        except ValueError:
+            self.attendance_alert_var.set("Enter a valid date in YYYY-MM-DD format.")
+            self.status_var.set("Attendance date must use YYYY-MM-DD.")
+            self._schedule_attendance_refresh()
+            return
+
+        now = datetime.now().astimezone()
+        rows = self.database.daily_attendance(attendance_date, now=now)
+        for item in self.attendance_tree.get_children():
+            self.attendance_tree.delete(item)
+
+        overdue_names: list[str] = []
+        pending_names: list[str] = []
+        for row in rows:
+            if row.overdue:
+                status = "OVERDUE — MISSING OUT"
+                overdue_names.append(row.person.name)
+            elif row.unmatched_in:
+                status = "IN — OUT PENDING"
+                pending_names.append(row.person.name)
+            elif row.first_in is None:
+                status = "No attendance"
+            else:
+                status = "Complete"
+            late = "LATE" if row.late else ("On time" if row.first_in else "—")
+            self.attendance_tree.insert(
+                "",
+                "end",
+                iid=str(row.person.id),
+                values=(
+                    row.person.name,
+                    row.person.grade,
+                    row.person.section,
+                    row.first_in.strftime("%H:%M:%S") if row.first_in else "—",
+                    row.final_out.strftime("%H:%M:%S") if row.final_out else "—",
+                    late,
+                    status,
+                ),
+                tags=("overdue",) if row.overdue else (),
+            )
+        self.attendance_tree.tag_configure("overdue", foreground="#a02f2f")
+        if overdue_names:
+            self.attendance_alert_var.set(
+                f"OVERDUE — missing OUT after 18:00: {', '.join(overdue_names)}"
+            )
+        elif pending_names:
+            self.attendance_alert_var.set(
+                f"OUT pending before 18:00: {', '.join(pending_names)}"
+            )
+        else:
+            self.attendance_alert_var.set("No missing OUTs for this date.")
+        self._schedule_attendance_refresh()
+
+    def _schedule_attendance_refresh(self) -> None:
+        self.attendance_refresh_after = self.root.after(
+            60_000,
+            self._on_attendance_refresh_timer,
+        )
+
+    def _on_attendance_refresh_timer(self) -> None:
+        self.attendance_refresh_after = None
+        self._refresh_attendance()
 
     def _focus_people_table(self) -> str:
         self.notebook.select(self.people_page)
@@ -773,23 +902,58 @@ class App:
         except Exception as exc:
             self.events.put(("worker_error", f"Could not save verification result: {exc}"))
             return
-        result = (person, uid, success, score, detail, error, latency_ms)
+        attendance_event = None
+        attendance_error = None
+        if success:
+            try:
+                attendance_event = self.database.record_attendance_scan(person.id)
+            except Exception as exc:
+                attendance_error = str(exc)
+        result = (
+            person,
+            uid,
+            success,
+            score,
+            detail,
+            error,
+            latency_ms,
+            attendance_event,
+            attendance_error,
+        )
         self.events.put(("result", result))
 
     def _show_result(self, result: tuple[Any, ...]) -> None:
         self.verification_in_progress = False
         self.verification_cancel = None
-        person, _uid, success, score, _detail, error, latency_ms = result
+        (
+            person,
+            _uid,
+            success,
+            score,
+            _detail,
+            error,
+            latency_ms,
+            attendance_event,
+            attendance_error,
+        ) = result
         self._refresh()
+        self._refresh_attendance()
         if error:
             if error == "Camera verification was cancelled.":
                 self.status_var.set(f"Verification cancelled for {person.name}.")
             else:
                 self.status_var.set(f"Verification failed for {person.name}: {error}")
         elif success:
-            self.status_var.set(
-                f"Access granted — {person.name} (score {score:.3f}, {latency_ms:.0f} ms)."
-            )
+            status = f"Access granted — {person.name} (score {score:.3f}, {latency_ms:.0f} ms)."
+            if attendance_event is not None:
+                attendance_direction, attendance_time = attendance_event
+                status += (
+                    f" Attendance {attendance_direction} recorded at "
+                    f"{attendance_time.strftime('%H:%M:%S')}."
+                )
+            elif attendance_error:
+                status += f" Attendance could not be recorded: {attendance_error}"
+            self.status_var.set(status)
         else:
             self.status_var.set(
                 f"Access denied — face did not match {person.name} ({latency_ms:.0f} ms)."
@@ -803,6 +967,11 @@ class App:
             info = f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
             if error:
                 info = f"{info}\n{error}"
+            if attendance_event is not None:
+                attendance_direction, _attendance_time = attendance_event
+                info = f"{info}\nAttendance: {attendance_direction}"
+            if attendance_error:
+                info = f"{info}\nAttendance could not be recorded: {attendance_error}"
             self._show_access_result(result_text, info, result_color)
         else:
             self._reset_display_to_idle()
@@ -1047,6 +1216,9 @@ class App:
 
     def _close(self) -> None:
         self.stop_scanner.set()
+        if self.attendance_refresh_after is not None:
+            self.root.after_cancel(self.attendance_refresh_after)
+            self.attendance_refresh_after = None
         if self.verification_cancel is not None:
             self.verification_cancel.set()
         if self.result_flash_after is not None:

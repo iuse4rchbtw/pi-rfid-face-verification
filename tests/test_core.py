@@ -1,11 +1,13 @@
 import io
 import os
+import queue
 import sqlite3
 import tempfile
 import threading
 import unittest
 from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import date, datetime
 from types import ModuleType, SimpleNamespace
 from pathlib import Path
 from typing import Callable
@@ -110,6 +112,112 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(events[0]["uid"], "0C")
         self.assertEqual(events[-1]["uid"], "01")
 
+    def test_attendance_scans_alternate_in_and_out_per_person_and_date(self) -> None:
+        person = self.database.create_person(
+            "Ada Lovelace", "10", "B", self.photo, b"face-template", ["04A102FF"]
+        )
+        first_day = date(2026, 3, 10)
+        scans = [
+            datetime(2026, 3, 10, 7, 0),
+            datetime(2026, 3, 10, 12, 0),
+            datetime(2026, 3, 10, 13, 0),
+            datetime(2026, 3, 10, 17, 0),
+        ]
+
+        directions = [
+            self.database.record_attendance_scan(person.id, scan)[0]
+            for scan in scans
+        ]
+
+        self.assertEqual(directions, ["IN", "OUT", "IN", "OUT"])
+        with self.database.connection() as conn:
+            raw_directions = [
+                row["direction"]
+                for row in conn.execute(
+                    "SELECT direction FROM attendance_events ORDER BY id"
+                )
+            ]
+        self.assertEqual(raw_directions, directions)
+
+        next_day = datetime(2026, 3, 11, 8, 0)
+        self.assertEqual(self.database.record_attendance_scan(person.id, next_day)[0], "IN")
+        daily = self.database.daily_attendance(
+            first_day,
+            now=datetime(2026, 3, 10, 18, 30),
+        )[0]
+        self.assertEqual(daily.first_in, scans[0].astimezone())
+        self.assertEqual(daily.final_out, scans[-1].astimezone())
+        self.assertFalse(daily.unmatched_in)
+
+    def test_attendance_late_cutoff_is_strictly_after_705(self) -> None:
+        on_time = self.database.create_person(
+            "On Time", "10", "B", self.photo, b"on-time", ["00000001"]
+        )
+        late = self.database.create_person(
+            "Late", "10", "B", self.photo, b"late", ["00000002"]
+        )
+        report_date = date(2026, 3, 10)
+        self.database.record_attendance_scan(on_time.id, datetime(2026, 3, 10, 7, 5, 0))
+        self.database.record_attendance_scan(late.id, datetime(2026, 3, 10, 7, 5, 1))
+
+        attendance = {
+            row.person.id: row
+            for row in self.database.daily_attendance(
+                report_date,
+                now=datetime(2026, 3, 10, 8, 0),
+            )
+        }
+
+        self.assertFalse(attendance[on_time.id].late)
+        self.assertTrue(attendance[late.id].late)
+
+    def test_unmatched_in_becomes_overdue_at_1800(self) -> None:
+        person = self.database.create_person(
+            "Ada Lovelace", "10", "B", self.photo, b"face-template", ["04A102FF"]
+        )
+        report_date = date(2026, 3, 10)
+        self.database.record_attendance_scan(person.id, datetime(2026, 3, 10, 8, 0))
+
+        before_deadline = self.database.daily_attendance(
+            report_date,
+            now=datetime(2026, 3, 10, 17, 59, 59),
+        )[0]
+        at_deadline = self.database.daily_attendance(
+            report_date,
+            now=datetime(2026, 3, 10, 18, 0),
+        )[0]
+
+        self.assertTrue(before_deadline.unmatched_in)
+        self.assertFalse(before_deadline.overdue)
+        self.assertTrue(at_deadline.overdue)
+
+    def test_daily_attendance_includes_people_with_no_events(self) -> None:
+        scanned = self.database.create_person(
+            "Scanned", "10", "B", self.photo, b"scanned", ["00000001"]
+        )
+        absent = self.database.create_person(
+            "No Scan", "10", "B", self.photo, b"absent", ["00000002"]
+        )
+        report_date = date(2026, 3, 10)
+        self.database.record_attendance_scan(scanned.id, datetime(2026, 3, 10, 8, 0))
+        self.database.record_attendance_scan(scanned.id, datetime(2026, 3, 10, 12, 0))
+
+        attendance = {
+            row.person.id: row
+            for row in self.database.daily_attendance(
+                report_date,
+                now=datetime(2026, 3, 10, 13, 0),
+            )
+        }
+
+        self.assertEqual(set(attendance), {scanned.id, absent.id})
+        self.assertEqual(attendance[scanned.id].first_in.hour, 8)
+        self.assertEqual(attendance[scanned.id].final_out.hour, 12)
+        self.assertIsNone(attendance[absent.id].first_in)
+        self.assertIsNone(attendance[absent.id].final_out)
+        self.assertFalse(attendance[absent.id].late)
+        self.assertFalse(attendance[absent.id].unmatched_in)
+
     def test_migrates_existing_people_to_unknown_model_and_reenroll_preserves_cards(self) -> None:
         legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
         connection = sqlite3.connect(legacy_path)
@@ -158,6 +266,12 @@ class DatabaseTests(unittest.TestCase):
             connection.close()
 
         migrated = Database(legacy_path)
+        with migrated.connection() as conn:
+            attendance_table = conn.execute(
+                """SELECT 1 FROM sqlite_master
+                   WHERE type = 'table' AND name = 'attendance_events'"""
+            ).fetchone()
+        self.assertIsNotNone(attendance_table)
         old_person = migrated.get_person(1)
         self.assertIsNotNone(old_person)
         self.assertEqual(old_person.face_model_id, "legacy-unversioned")
@@ -724,6 +838,50 @@ class AdapterTests(unittest.TestCase):
 
         self.assertTrue(match.matched)
         self.assertEqual(match.score, 0.9)
+
+    def test_attendance_records_only_after_successful_face_verification(self) -> None:
+        class ToggleFaceEngine:
+            matched = True
+
+            def verify(self, _template: bytes, _image: object) -> FaceMatch:
+                return FaceMatch(self.matched, 0.9)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photo = root / "photo.jpg"
+            photo.write_bytes(b"enrollment-photo")
+            database = Database(root / "app.sqlite3")
+            person = database.create_person(
+                "Ada Lovelace",
+                "10",
+                "B",
+                photo,
+                b"face-template",
+                ["04A102FF"],
+            )
+            engine = ToggleFaceEngine()
+            app = App.__new__(App)
+            app.database = database
+            app.face_engine = engine
+            app.camera = None
+            app.events = queue.Queue()
+
+            app._verify_worker(person, "04A102FF", object(), False, None, None)
+            success_result = app.events.get_nowait()[1]
+            self.assertTrue(success_result[2])
+            self.assertEqual(success_result[7][0], "IN")
+
+            engine.matched = False
+            app._verify_worker(person, "04A102FF", object(), False, None, None)
+            failed_result = app.events.get_nowait()[1]
+            self.assertFalse(failed_result[2])
+            self.assertIsNone(failed_result[7])
+            with database.connection() as conn:
+                event_count = conn.execute(
+                    "SELECT COUNT(*) FROM attendance_events WHERE person_id = ?",
+                    (person.id,),
+                ).fetchone()[0]
+            self.assertEqual(event_count, 1)
 
     def test_camera_aborts_immediately_when_multiple_faces_are_detected(self) -> None:
         class CameraStub:

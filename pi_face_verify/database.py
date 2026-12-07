@@ -3,13 +3,16 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import contextmanager
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Iterator
 
-from .models import Person
+from .models import DailyAttendance, Person
 
 _UID_SEPARATORS = re.compile(r"[\s:-]+")
 _UID_HEX = re.compile(r"^[0-9A-F]+$")
+LATE_AFTER = time(7, 5, 0)
+OUT_DEADLINE = time(18, 0, 0)
 
 
 def normalize_uid(uid: str) -> str:
@@ -77,6 +80,15 @@ class Database:
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS attendance_events (
+                    id INTEGER PRIMARY KEY,
+                    person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+                    attendance_date TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('IN', 'OUT'))
+                );
+                CREATE INDEX IF NOT EXISTS attendance_date_person_idx
+                    ON attendance_events(attendance_date, person_id, id);
                 """
             )
             # Existing databases predate model IDs. Mark their templates as
@@ -272,6 +284,89 @@ class Database:
                 # their measured elapsed milliseconds, including camera shutdown.
                 (normalize_uid(uid), person_id, int(success), score, latency_ms, detail),
             )
+
+    def record_attendance_scan(
+        self,
+        person_id: int,
+        occurred_at: datetime | None = None,
+    ) -> tuple[str, datetime]:
+        """Record the next IN/OUT event for a person's local calendar day."""
+        local_time = (occurred_at or datetime.now().astimezone()).astimezone()
+        attendance_date = local_time.date().isoformat()
+        with self.connection() as conn:
+            # Serialize the read-then-insert transition so concurrent scans alternate safely.
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM people WHERE id = ?",
+                (person_id,),
+            ).fetchone() is None:
+                raise ValueError("Person no longer exists; refresh the people list.")
+            previous = conn.execute(
+                """SELECT direction FROM attendance_events
+                   WHERE person_id = ? AND attendance_date = ?
+                   ORDER BY id DESC LIMIT 1""",
+                (person_id, attendance_date),
+            ).fetchone()
+            direction = "OUT" if previous is not None and previous["direction"] == "IN" else "IN"
+            conn.execute(
+                """INSERT INTO attendance_events
+                   (person_id, attendance_date, occurred_at, direction)
+                   VALUES (?, ?, ?, ?)""",
+                (person_id, attendance_date, local_time.isoformat(timespec="seconds"), direction),
+            )
+        return direction, local_time
+
+    def daily_attendance(
+        self,
+        attendance_date: date,
+        now: datetime | None = None,
+    ) -> list[DailyAttendance]:
+        """Summarize every enrolled person for a date, including people with no scans."""
+        local_now = (now or datetime.now().astimezone()).astimezone()
+        date_key = attendance_date.isoformat()
+        people = self.list_people()
+        with self.connection() as conn:
+            rows = conn.execute(
+                """SELECT person_id, occurred_at, direction FROM attendance_events
+                   WHERE attendance_date = ? AND person_id IS NOT NULL
+                   ORDER BY id""",
+                (date_key,),
+            ).fetchall()
+
+        events_by_person: dict[int, list[tuple[datetime, str]]] = {}
+        for row in rows:
+            person_id = int(row["person_id"])
+            events_by_person.setdefault(person_id, []).append(
+                (datetime.fromisoformat(str(row["occurred_at"])), str(row["direction"]))
+            )
+
+        summaries: list[DailyAttendance] = []
+        for person in people:
+            events = events_by_person.get(person.id, [])
+            first_in = next((stamp for stamp, kind in events if kind == "IN"), None)
+            final_out = next(
+                (stamp for stamp, kind in reversed(events) if kind == "OUT"),
+                None,
+            )
+            unmatched_in = bool(events) and events[-1][1] == "IN"
+            overdue = unmatched_in and (
+                attendance_date < local_now.date()
+                or (
+                    attendance_date == local_now.date()
+                    and local_now.time().replace(tzinfo=None) >= OUT_DEADLINE
+                )
+            )
+            summaries.append(
+                DailyAttendance(
+                    person=person,
+                    first_in=first_in,
+                    final_out=final_out,
+                    late=first_in is not None and first_in.time() > LATE_AFTER,
+                    unmatched_in=unmatched_in,
+                    overdue=overdue,
+                )
+            )
+        return summaries
 
     def counts(self) -> tuple[int, int, int]:
         with self.connection() as conn:
