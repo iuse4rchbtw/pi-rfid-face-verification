@@ -473,7 +473,11 @@ class AdapterTests(unittest.TestCase):
         person = SimpleNamespace(name="Ada", grade="10", section="A")
         app._open_camera_preview(person)
         app._show_verification_status(person)
-        app._show_access_result("ACCESS GRANTED", "Ada", "#167d3e")
+        long_message = "Multiple faces were detected; ask other people to leave the camera view."
+        app._show_access_result("ACCESS DENIED", long_message, "#b42318")
+        self.assertEqual(app.preview_identity.options["text"], long_message)
+        self.assertEqual(app.preview_identity.options["wraplength"], 1050)
+        self.assertEqual(app.preview_identity.options["justify"], "center")
         app._reset_display_to_idle()
         self.assertFalse(app.preview_window.deiconified)
         self.assertFalse(app.root.withdrawn)

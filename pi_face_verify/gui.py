@@ -118,7 +118,13 @@ class App:
 
         footer = ttk.Frame(shell)
         footer.pack(fill="x", pady=(14, 0))
-        ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel").pack(side="left")
+        ttk.Label(
+            footer,
+            textvariable=self.status_var,
+            style="Status.TLabel",
+            wraplength=620,
+            justify="left",
+        ).pack(side="left", fill="x", expand=True)
         if hasattr(self.reader, "feed"):
             ttk.Label(footer, text="Demo card UID").pack(side="left", padx=(18, 6))
             self.demo_uid_var = tk.StringVar()
@@ -928,10 +934,10 @@ class App:
         self.preview_image = None
         if self.preview_label is not None:
             self.preview_label.configure(image="", text="Starting camera…", font=("TkDefaultFont", 24))
+        self._set_kiosk_identity(
+            f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
+        )
         if self.preview_identity is not None:
-            self.preview_identity.configure(
-                text=f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
-            )
             self.preview_identity.place(relx=0.5, rely=0.04, anchor="n")
         if self.preview_result is not None:
             self.preview_result.place_forget()
@@ -948,10 +954,10 @@ class App:
                 text="Verifying face...",
                 font=("TkDefaultFont", 36, "bold"),
             )
+        self._set_kiosk_identity(
+            f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
+        )
         if self.preview_identity is not None:
-            self.preview_identity.configure(
-                text=f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
-            )
             self.preview_identity.place(relx=0.5, rely=0.04, anchor="n")
         if self.preview_result is not None:
             self.preview_result.place_forget()
@@ -964,8 +970,8 @@ class App:
         if self.preview_label is not None:
             # Keep the most recent camera frame underneath the access banner.
             self.preview_label.configure(text="")
+        self._set_kiosk_identity(details)
         if self.preview_identity is not None:
-            self.preview_identity.configure(text=details)
             self.preview_identity.place(relx=0.5, rely=0.04, anchor="n")
         if self.preview_result is not None:
             self.preview_result.configure(text=title, bg=color, fg="white")
@@ -977,6 +983,14 @@ class App:
         if self.result_flash_after is not None:
             self.root.after_cancel(self.result_flash_after)
         self.result_flash_after = self.root.after(1400, self._finish_result_flash)
+
+    def _set_kiosk_identity(self, text: str) -> None:
+        if self.preview_identity is not None:
+            self.preview_identity.configure(
+                text=text,
+                wraplength=max(320, round(self.preview_size[0] * 0.82)),
+                justify="center",
+            )
 
     def _cancel_camera_preview(self) -> None:
         # Closing the visual window signals the worker to stop at its next safe
