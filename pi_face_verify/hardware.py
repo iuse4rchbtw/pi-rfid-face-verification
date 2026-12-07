@@ -24,33 +24,48 @@ class MockRFIDReader:
 
 
 class PN532Reader:
-    """PN532 passive-target reader over SPI using Adafruit CircuitPython.
+    """PN532 passive-target reader over I2C using Adafruit CircuitPython.
 
-    The library handles PN532 SPI framing and polling. This adapter exposes only
-    normalized card UIDs; it never reads or writes card memory.
+    The driver handles I2C framing and card polling. Raspberry Pi's I2C setup uses
+    the PN532 request pin to wake the chip without relying on clock stretching.
+    This adapter exposes only normalized UIDs; it never reads or writes card data.
     """
 
-    def __init__(self, chip_select_pin: str = "D8"):
+    def __init__(
+        self,
+        address: int = 0x24,
+        req_pin: str = "D12",
+        reset_pin: str = "D6",
+    ):
         try:
             import board
             import busio
             import digitalio
-            from adafruit_pn532.spi import PN532_SPI
+            from adafruit_pn532.i2c import PN532_I2C
         except ImportError as exc:
             raise RuntimeError(
                 "PN532 mode requires Adafruit Blinka and adafruit-circuitpython-pn532."
             ) from exc
-        if not hasattr(board, chip_select_pin):
-            raise ValueError(f"Unknown Blinka chip-select pin {chip_select_pin!r}.")
 
-        self._spi = busio.SPI(board.SCK, MOSI=board.MOSI, MISO=board.MISO)
-        self._chip_select = digitalio.DigitalInOut(getattr(board, chip_select_pin))
+        self._i2c = None
+        self._req = None
+        self._reset = None
         try:
-            self._pn532 = PN532_SPI(self._spi, self._chip_select, debug=False)
+            self._i2c = busio.I2C(board.SCL, board.SDA)
+            self._req = digitalio.DigitalInOut(getattr(board, req_pin))
+            self._reset = digitalio.DigitalInOut(getattr(board, reset_pin))
+            self._pn532 = PN532_I2C(
+                self._i2c,
+                address=address,
+                debug=False,
+                reset=self._reset,
+                req=self._req,
+            )
             firmware = self._pn532.firmware_version
             if not firmware:
                 raise RuntimeError(
-                    "PN532 did not respond; check SPI mode, chip-select wiring, and module power."
+                    "PN532 did not respond; check I2C mode, SDA/SCL, request/reset wiring, "
+                    "I2C address, and module power."
                 )
             self.firmware_version = tuple(firmware)
             self._pn532.SAM_configuration()
@@ -69,12 +84,11 @@ class PN532Reader:
         return self.format_uid(target) if target is not None else None
 
     def close(self) -> None:
-        chip_select = getattr(self, "_chip_select", None)
-        spi = getattr(self, "_spi", None)
-        if chip_select is not None:
-            chip_select.deinit()
-        if spi is not None:
-            spi.deinit()
+        # Release GPIO and I2C resources even when PN532 initialization fails.
+        for resource_name in ("_req", "_reset", "_i2c"):
+            resource = getattr(self, resource_name, None)
+            if resource is not None:
+                resource.deinit()
 
 
 class OpenCVCamera:

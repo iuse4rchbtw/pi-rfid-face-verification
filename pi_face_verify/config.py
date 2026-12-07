@@ -16,7 +16,9 @@ class Settings:
     detector_model: Path
     recognizer_model: Path
     face_threshold: float
-    pn532_cs_pin: str
+    pn532_i2c_address: int
+    pn532_req_pin: str
+    pn532_reset_pin: str
 
     @classmethod
     def from_env(cls, app_dir: Path | None = None) -> Settings:
@@ -45,9 +47,27 @@ class Settings:
             "PI_FACE_RECOGNIZER_MODEL",
             root / "models" / "face_recognition_sface_2021dec.onnx",
         )
-        chip_select = os.environ.get("PI_RFID_CS_PIN", "D8").strip()
-        if not chip_select:
-            raise ValueError("PI_RFID_CS_PIN must name a Blinka board pin, such as 'D8'.")
+        # Reject the old setting only for hardware mode so stale SPI environment
+        # variables never break the mock/demo path on a development computer.
+        if reader == "pn532":
+            if "PI_RFID_CS_PIN" in os.environ:
+                raise ValueError(
+                    "PI_RFID_CS_PIN is no longer supported: PN532 now uses I2C. "
+                    "Remove it and configure PI_RFID_I2C_ADDRESS if needed."
+                )
+            try:
+                i2c_address = int(os.environ.get("PI_RFID_I2C_ADDRESS", "0x24"), 0)
+            except ValueError as exc:
+                raise ValueError("PI_RFID_I2C_ADDRESS must be an integer such as 0x24.") from exc
+            if not 0x03 <= i2c_address <= 0x77:
+                raise ValueError("PI_RFID_I2C_ADDRESS must be a valid 7-bit I2C address.")
+            req_pin = os.environ.get("PI_RFID_REQ_PIN", "D12").strip()
+            reset_pin = os.environ.get("PI_RFID_RESET_PIN", "D6").strip()
+            if not req_pin or not reset_pin:
+                raise ValueError("PN532 I2C request and reset pins must be configured.")
+        else:
+            # Hardware-only environment variables must not interfere with demo mode.
+            i2c_address, req_pin, reset_pin = 0x24, "D12", "D6"
         return cls(
             data_dir=data_dir,
             rfid_reader=reader,
@@ -56,5 +76,7 @@ class Settings:
             detector_model=Path(detector).expanduser(),
             recognizer_model=Path(recognizer).expanduser(),
             face_threshold=threshold,
-            pn532_cs_pin=chip_select,
+            pn532_i2c_address=i2c_address,
+            pn532_req_pin=req_pin,
+            pn532_reset_pin=reset_pin,
         )

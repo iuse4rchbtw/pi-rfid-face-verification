@@ -1,4 +1,4 @@
-# PN532 SPI reader support
+# PN532 I2C reader support
 adafruit-blinka>=8.0
 adafruit-circuitpython-pn532>=2.2.1
 

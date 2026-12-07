@@ -1,10 +1,10 @@
 # Pi RFID Face Verification
 
-A local desktop application for registering people, associating multiple RFID cards with each person, and verifying a scanned card against a face photo. It uses Tkinter, SQLite, a PN532 reader over SPI, and OpenCV YuNet/SFace inference. Normal startup uses production hardware/model settings; separate launchers select the clearly marked exact-image demo mode.
+A local desktop application for registering people, associating multiple RFID cards with each person, and verifying a scanned card against a face photo. It uses Tkinter, SQLite, a PN532 reader over I2C, and OpenCV YuNet/SFace inference. Normal startup uses production hardware/model settings; separate launchers select the clearly marked exact-image demo mode.
 
 ## Run in production mode
 
-Normal startup now defaults to production adapters: PN532 RFID over SPI, a USB camera through OpenCV, and YuNet/SFace inference. Install the optional Pi dependencies and download the two ONNX files as described below, or override their paths with the model environment variables. Production startup fails with a clear error if hardware support or model files are missing.
+Normal startup defaults to production adapters: PN532 RFID over I2C, a USB camera through OpenCV, and YuNet/SFace inference. Install the optional Pi dependencies and download the two ONNX files as described below, or override their paths with the model environment variables. Production startup fails with a clear error if hardware support or model files are missing.
 
 ```bash
 # Run from the project directory.
@@ -50,32 +50,31 @@ Data is stored locally in `data/verification.sqlite3` and `data/photos/`. Overri
 
 ## Raspberry Pi 4 setup
 
-1. Enable SPI in `raspi-config`, reboot, and verify `/dev/spidev0.0` exists.
-2. Set your PN532 breakout's interface switches/jumpers to **SPI**. Connect it to SPI0:
+1. Enable I2C in `raspi-config` and reboot. The default PN532 I2C address is `0x24`; you can check that the reader is visible with `i2cdetect -y 1` (from `i2c-tools`).
+2. Set your PN532 breakout's interface switches/jumpers to **I2C**. Connect it to the Raspberry Pi 4:
 
    | PN532 breakout | Raspberry Pi 4 |
    | --- | --- |
    | VCC | 3V3 (pin 1), if supported by your breakout |
    | GND | Ground (pin 6) |
-   | SS / SSEL / CS | SPI0 CE0 / GPIO8 (pin 24), default `D8` |
-   | SCK | SPI0 SCLK / GPIO11 (pin 23) |
-   | MOSI | SPI0 MOSI / GPIO10 (pin 19) |
-   | MISO | SPI0 MISO / GPIO9 (pin 21) |
-   | RST / IRQ | Not used by this SPI adapter |
+   | SDA | I2C1 SDA / GPIO2 (pin 3) |
+   | SCL | I2C1 SCL / GPIO3 (pin 5) |
+   | P32 / H_REQ | GPIO18 (pin 12), default Blinka pin `D12` |
+   | RSTPD_N / reset | GPIO25 (pin 22), default Blinka pin `D6` |
 
-   PN532 breakout layouts and voltage requirements differ. Follow the specific board's SPI and power documentation, and never apply 5 V logic to Raspberry Pi GPIO. Change the chip-select board pin with `PI_RFID_CS_PIN` if you use a different SPI CE line.
+   The Adafruit PN532 I2C driver recommends connecting P32/H_REQ on Raspberry Pi so it can wake the reader without relying on I2C clock stretching; this app uses that pin by default. If your breakout labels these pins differently or does not expose them, check its documentation before wiring. Breakout layouts and voltage requirements differ; never apply 5 V logic to Raspberry Pi GPIO.
 3. Install Tkinter, PN532/Blinka, camera, and OpenCV packages. Raspberry Pi OS package names and OpenCV builds vary by release. One option is:
 
    ```bash
    sudo apt update
-   sudo apt install python3-tk python3-opencv python3-venv
+   sudo apt install python3-tk python3-opencv python3-venv i2c-tools
    python3 -m venv --system-site-packages .venv
    . .venv/bin/activate
    python -m pip install -e .
    python -m pip install adafruit-blinka adafruit-circuitpython-pn532
    ```
 
-   Check that the installed OpenCV build includes `FaceDetectorYN` and `FaceRecognizerSF`. If not, use a compatible `opencv-contrib-python` build for your OS/Python release. The project's `pi` extra lists pip dependencies, but ARM wheel availability can vary.
+   Check that the installed OpenCV build includes `FaceDetectorYN` and `FaceRecognizerSF`. If not, use a compatible `opencv-contrib-python` build for your OS/Python release. The project's `pi` extra includes Adafruit Blinka and the CircuitPython PN532 driver (which provides its I2C interface), plus the OpenCV dependencies; ARM wheel availability can vary.
 4. Download the two ONNX files into `models/`. The official OpenCV model cards are [YuNet](https://huggingface.co/opencv/face_detection_yunet) and [SFace](https://huggingface.co/opencv/face_recognition_sface). From Bash on Linux/macOS:
 
    ```bash
@@ -103,7 +102,9 @@ Data is stored locally in `data/verification.sqlite3` and `data/photos/`. Overri
 
    ```bash
    export PI_RFID_READER=pn532
-   export PI_RFID_CS_PIN=D8
+   export PI_RFID_I2C_ADDRESS=0x24
+   export PI_RFID_REQ_PIN=D12
+   export PI_RFID_RESET_PIN=D6
    export PI_CAMERA=opencv
    export PI_FACE_ENGINE=opencv
    export PI_FACE_DETECTOR_MODEL="$HOME/models/face_detection_yunet_2023mar.onnx"
@@ -111,7 +112,7 @@ Data is stored locally in `data/verification.sqlite3` and `data/photos/`. Overri
    python -m pi_face_verify.app
    ```
 
-   For a USB webcam, use `PI_CAMERA=opencv`; the default device index is `0`, configurable with `PI_CAMERA_DEVICE`. To inspect camera indexes on Raspberry Pi OS, use `v4l2-ctl --list-devices` (from the `v4l-utils` package). For a desktop/file-based camera test, set `PI_CAMERA=file`. PN532 SPI uses the board's default SPI pins; `PI_RFID_CS_PIN` defaults to `D8` (GPIO8 / CE0).
+   For a USB webcam, use `PI_CAMERA=opencv`; the default device index is `0`, configurable with `PI_CAMERA_DEVICE`. To inspect camera indexes on Raspberry Pi OS, use `v4l2-ctl --list-devices` (from the `v4l-utils` package). For a desktop/file-based camera test, set `PI_CAMERA=file`.
 
 ## Model recommendation and limitations
 
@@ -127,13 +128,17 @@ Face photos and templates are sensitive biometric data, especially for children.
 | --- | --- | --- |
 | `PI_APP_DATA_DIR` | `./data` | Local database and photo storage |
 | `PI_RFID_READER` | `pn532` | `mock` or `pn532` |
-| `PI_RFID_CS_PIN` | `D8` | Blinka board pin used for PN532 chip select (GPIO8 / CE0 by default) |
+| `PI_RFID_I2C_ADDRESS` | `0x24` | PN532's 7-bit I2C address |
+| `PI_RFID_REQ_PIN` | `D12` | Blinka board pin connected to PN532 P32/H_REQ |
+| `PI_RFID_RESET_PIN` | `D6` | Blinka board pin connected to PN532 reset |
 | `PI_CAMERA` | `opencv` | `file`, `opencv`, or `picamera2`; real cameras activate only after a known card scan |
 | `PI_CAMERA_DEVICE` | `0` | OpenCV camera device index |
 | `PI_FACE_ENGINE` | `opencv` | `demo` or `opencv` |
 | `PI_FACE_DETECTOR_MODEL` | `./models/face_detection_yunet_2023mar.onnx` | YuNet ONNX path |
 | `PI_FACE_RECOGNIZER_MODEL` | `./models/face_recognition_sface_2021dec.onnx` | SFace ONNX path |
 | `PI_FACE_THRESHOLD` | `0.40` | Cosine similarity threshold, 0 to 1 |
+
+`PI_RFID_CS_PIN` was the previous SPI setting and is no longer supported. If it is set while `PI_RFID_READER=pn532`, startup stops with an instruction to remove it; the mock/demo path ignores that obsolete setting.
 
 The application fails closed on unknown cards and face-engine errors. Registering a person requires one card, a photo with exactly one detectable face when OpenCV is enabled, and a working configured face engine.
 

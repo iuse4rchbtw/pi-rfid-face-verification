@@ -20,7 +20,11 @@ def main() -> None:
     if settings.rfid_reader == "mock":
         reader = MockRFIDReader()
     else:
-        reader = PN532Reader(settings.pn532_cs_pin)
+        reader = PN532Reader(
+            settings.pn532_i2c_address,
+            settings.pn532_req_pin,
+            settings.pn532_reset_pin,
+        )
 
     if settings.camera == "file":
         camera = None

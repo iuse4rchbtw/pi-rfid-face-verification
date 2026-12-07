@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from types import ModuleType, SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -153,6 +154,62 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(reader.read_uid(0.1), "04AABBCC")
         self.assertEqual(PN532Reader.format_uid(bytes([0x04, 0x01, 0x02, 0xFF])), "040102FF")
 
+    def test_pn532_reader_uses_i2c_request_and_reset_pins(self) -> None:
+        class FakePin:
+            def __init__(self, pin: object):
+                self.pin = pin
+                self.deinitialized = False
+
+            def deinit(self) -> None:
+                self.deinitialized = True
+
+        class FakeI2C:
+            def __init__(self, scl: object, sda: object):
+                self.scl = scl
+                self.sda = sda
+                self.deinitialized = False
+
+            def deinit(self) -> None:
+                self.deinitialized = True
+
+        class FakePN532:
+            def __init__(self, i2c: FakeI2C, **kwargs: object):
+                self.i2c = i2c
+                self.kwargs = kwargs
+                self.firmware_version = (1, 2, 3)
+                self.configured = False
+
+            def SAM_configuration(self) -> None:
+                self.configured = True
+
+        pins = SimpleNamespace(SCL=object(), SDA=object(), D12=object(), D6=object())
+        busio = SimpleNamespace(I2C=FakeI2C)
+        digitalio = SimpleNamespace(DigitalInOut=FakePin)
+        pn532_module = ModuleType("adafruit_pn532.i2c")
+        pn532_module.PN532_I2C = FakePN532
+        modules = {
+            "board": pins,
+            "busio": busio,
+            "digitalio": digitalio,
+            "adafruit_pn532": ModuleType("adafruit_pn532"),
+            "adafruit_pn532.i2c": pn532_module,
+        }
+
+        with patch.dict("sys.modules", modules):
+            reader = PN532Reader(0x24, "D12", "D6")
+
+        self.assertEqual(reader._pn532.i2c.scl, pins.SCL)
+        self.assertEqual(reader._pn532.i2c.sda, pins.SDA)
+        self.assertEqual(reader._pn532.kwargs["address"], 0x24)
+        self.assertIs(reader._pn532.kwargs["req"], reader._req)
+        self.assertIs(reader._pn532.kwargs["reset"], reader._reset)
+        self.assertTrue(reader._pn532.configured)
+
+        reader.close()
+        self.assertTrue(reader._req.deinitialized)
+        self.assertTrue(reader._reset.deinitialized)
+        self.assertTrue(reader._i2c.deinitialized)
+
     def test_camera_waits_for_a_face_then_verifies(self) -> None:
         class CameraStub:
             def capture(self) -> int:
@@ -221,6 +278,9 @@ class ConfigurationTests(unittest.TestCase):
                 settings = Settings.from_env(root)
 
         self.assertEqual(settings.rfid_reader, "pn532")
+        self.assertEqual(settings.pn532_i2c_address, 0x24)
+        self.assertEqual(settings.pn532_req_pin, "D12")
+        self.assertEqual(settings.pn532_reset_pin, "D6")
         self.assertEqual(settings.camera, "opencv")
         self.assertEqual(settings.face_engine, "opencv")
         self.assertEqual(
@@ -231,6 +291,39 @@ class ConfigurationTests(unittest.TestCase):
             settings.recognizer_model,
             root / "models" / "face_recognition_sface_2021dec.onnx",
         )
+
+    def test_pn532_i2c_settings_and_old_spi_setting(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.dict(
+                os.environ,
+                {
+                    "PI_RFID_I2C_ADDRESS": "0x25",
+                    "PI_RFID_REQ_PIN": "D16",
+                    "PI_RFID_RESET_PIN": "D20",
+                },
+                clear=True,
+            ):
+                settings = Settings.from_env(root)
+            self.assertEqual(settings.pn532_i2c_address, 0x25)
+            self.assertEqual(settings.pn532_req_pin, "D16")
+            self.assertEqual(settings.pn532_reset_pin, "D20")
+
+            with patch.dict(os.environ, {"PI_RFID_CS_PIN": "D8"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "now uses I2C"):
+                    Settings.from_env(root)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "PI_RFID_READER": "mock",
+                    "PI_RFID_CS_PIN": "D8",
+                    "PI_RFID_I2C_ADDRESS": "not-an-address",
+                },
+                clear=True,
+            ):
+                mock_settings = Settings.from_env(root)
+            self.assertEqual(mock_settings.rfid_reader, "mock")
 
 
 if __name__ == "__main__":

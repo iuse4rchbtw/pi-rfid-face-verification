@@ -9,6 +9,7 @@ description = "Local Raspberry Pi RFID and face-verification desktop application
 requires-python = ">=3.10"
 
 [project.optional-dependencies]
+# The CircuitPython PN532 package provides the I2C reader used by production mode.
 pi = [
   "adafruit-blinka>=8.0",
   "adafruit-circuitpython-pn532>=2.2.1",
