@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 import tkinter as tk
+from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
@@ -52,6 +53,11 @@ class App:
         self.preview_window: tk.Toplevel | None = None
         self.preview_label: ttk.Label | None = None
         self.preview_image: tk.PhotoImage | None = None
+        self.preview_identity: tk.Label | None = None
+        self.preview_result: tk.Label | None = None
+        self.preview_size = (0, 0)
+        self.result_flash_after: str | None = None
+        self.pending_uids: deque[str] = deque()
         self.last_uid: str | None = None
         self.last_uid_at = 0.0
         self.status_var = tk.StringVar(value="Ready")
@@ -131,7 +137,7 @@ class App:
         )
         self.events_tree = ttk.Treeview(
             self.overview,
-            columns=("time", "person", "card", "result", "detail"),
+            columns=("time", "person", "card", "result", "latency", "detail"),
             show="headings",
             height=10,
         )
@@ -140,7 +146,8 @@ class App:
             ("person", "Person", 190),
             ("card", "Card UID", 145),
             ("result", "Result", 100),
-            ("detail", "Details", 280),
+            ("latency", "Latency", 90),
+            ("detail", "Details", 230),
         ):
             self.events_tree.heading(key, text=title)
             self.events_tree.column(key, width=width, anchor="w")
@@ -199,6 +206,7 @@ class App:
                     event["name"] or "Unknown card",
                     event["uid"],
                     "Verified" if success else "Denied",
+                    f"{event['latency_ms']:.0f} ms" if event["latency_ms"] is not None else "—",
                     event["detail"],
                 ),
                 tags=("granted" if success else "denied",),
@@ -410,6 +418,7 @@ class App:
                 self.verification_cancel = None
                 self._close_camera_preview(cancel=False)
                 self.status_var.set(str(payload))
+                self._start_next_pending()
             elif kind == "camera_status":
                 self.status_var.set(str(payload))
             elif kind == "camera_frame":
@@ -446,8 +455,11 @@ class App:
             # its card taps fall through to the normal access-verification flow.
             self.scan_callback(uid)
             return
-        if self.verification_in_progress:
-            self.status_var.set("A face verification is already in progress; scan ignored.")
+        if self.verification_in_progress or self.result_flash_after is not None:
+            # The PN532 reader continues polling during camera inference and result
+            # feedback. Queue taps in order instead of silently dropping them.
+            self.pending_uids.append(uid)
+            self.status_var.set(f"Card {uid} accepted; queued for verification.")
             return
         person = self.database.find_person_by_card(uid)
         if person is None:
@@ -481,17 +493,20 @@ class App:
                 return
             image: Any = Path(selected)
             capture_in_worker = False
+            preview_size = None
         else:
             image = None
             capture_in_worker = True
             self.verification_cancel = threading.Event()
-            self._open_camera_preview(person.name)
+            # Collect monitor geometry on the Tk thread and pass plain integers to
+            # the worker; Tk widget APIs are never called from a background thread.
+            preview_size = self._open_camera_preview(person)
         self.status_var.set(f"Verifying {person.name}…")
         # Inference and camera capture can take seconds. Running them off the Tk thread
         # keeps the reader and window responsive while the camera is active.
         threading.Thread(
             target=self._verify_worker,
-            args=(person, uid, image, capture_in_worker, self.verification_cancel),
+            args=(person, uid, image, capture_in_worker, self.verification_cancel, preview_size),
             daemon=True,
         ).start()
 
@@ -502,12 +517,16 @@ class App:
         image: Any,
         capture_in_worker: bool,
         cancel_event: threading.Event | None,
+        preview_size: tuple[int, int] | None,
     ) -> None:
         """Capture/infer off-thread, close the camera, and persist a fail-closed result.
 
         Actual cameras stay active only for this attempt. A timeout, model error, or
         camera shutdown error all result in a denied event rather than a success.
         """
+        # Measure the whole attempt, not just model inference: camera startup and
+        # shutdown are part of the wait a person experiences after tapping a card.
+        started_at = time.monotonic()
         match = None
         error = None
         try:
@@ -524,7 +543,7 @@ class App:
                     if now - last_preview_at < 0.25:
                         return
                     last_preview_at = now
-                    self.events.put(("camera_frame", self._preview_png(frame)))
+                    self.events.put(("camera_frame", self._preview_png(frame, preview_size)))
 
                 match = verify_from_camera(
                     self.camera,
@@ -552,76 +571,156 @@ class App:
                     error = f"Could not deactivate camera: {exc}"
 
         score = match.score if match is not None else None
+        latency_ms = (time.monotonic() - started_at) * 1000
         success = bool(match and match.matched and error is None)
         detail = f"Face match score {score:.3f}" if success else (
             f"Face did not match ({score:.3f})" if score is not None and error is None else error or "No face match"
         )
         try:
-            self.database.record_verification(uid, person.id, success, score, detail)
+            self.database.record_verification(
+                uid, person.id, success, score, detail, latency_ms=latency_ms
+            )
         except Exception as exc:
             self.events.put(("worker_error", f"Could not save verification result: {exc}"))
             return
-        result = (person, uid, success, score, detail, error)
+        result = (person, uid, success, score, detail, error, latency_ms)
         self.events.put(("result", result))
 
     def _show_result(self, result: tuple[Any, ...]) -> None:
         self.verification_in_progress = False
         self.verification_cancel = None
-        self._close_camera_preview(cancel=False)
-        person, _uid, success, score, _detail, error = result
+        person, _uid, success, score, _detail, error, latency_ms = result
         self._refresh()
         if error:
             if error == "Camera verification was cancelled.":
                 self.status_var.set(f"Verification cancelled for {person.name}.")
-                return
-            self.status_var.set(f"Verification failed for {person.name}: {error}")
-            return
-        if success:
-            self.status_var.set(f"Verified — {person.name} (score {score:.3f}).")
+            else:
+                self.status_var.set(f"Verification failed for {person.name}: {error}")
+        elif success:
+            self.status_var.set(
+                f"Access granted — {person.name} (score {score:.3f}, {latency_ms:.0f} ms)."
+            )
         else:
-            self.status_var.set(f"Access denied — face did not match {person.name}.")
+            self.status_var.set(
+                f"Access denied — face did not match {person.name} ({latency_ms:.0f} ms)."
+            )
+        cancelled = error == "Camera verification was cancelled."
+        if self.preview_window is not None and not cancelled:
+            # Keep the full-screen result visible briefly without sleeping or
+            # entering a nested modal loop, so RFID events continue to be drained.
+            result_text = "ACCESS GRANTED" if success and not error else "ACCESS DENIED"
+            result_color = "#167d3e" if success and not error else "#b42318"
+            if self.preview_result is not None:
+                self.preview_result.configure(
+                    text=result_text,
+                    bg=result_color,
+                    fg="white",
+                )
+                self.preview_result.place(relx=0.5, rely=0.5, anchor="center")
+            if self.preview_identity is not None:
+                self.preview_identity.configure(
+                    text=f"{person.name}  |  Grade {person.grade}  |  Section {person.section}"
+                )
+            if error and self.preview_result is not None:
+                self.preview_result.configure(
+                    text=f"ACCESS DENIED\n{error}",
+                    font=("TkDefaultFont", 20, "bold"),
+                )
+            # Tk's event loop continues draining RFID events during this brief flash.
+            self.result_flash_after = self.root.after(1400, self._finish_result_flash)
+        else:
+            self._close_camera_preview(cancel=False)
+            self._start_next_pending()
 
     @staticmethod
-    def _preview_png(frame: Any) -> str:
-        """Downscale and encode a camera frame for a lightweight Tk image event."""
+    def _preview_png(frame: Any, target_size: tuple[int, int] | None) -> str:
+        """Fit and encode a camera frame for a full-screen Tk image event."""
         try:
             import cv2
         except ImportError as exc:
             raise RuntimeError("Camera preview requires OpenCV.") from exc
         height, width = frame.shape[:2]
-        scale = min(640 / width, 420 / height, 1.0)
-        if scale < 1:
-            frame = cv2.resize(
-                frame,
-                (max(1, int(width * scale)), max(1, int(height * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
-        encoded, buffer = cv2.imencode(".png", frame)
+        target_width, target_height = target_size or (width, height)
+        scale = min(target_width / width, target_height / height)
+        resized_width = max(1, round(width * scale))
+        resized_height = max(1, round(height * scale))
+        resized = cv2.resize(
+            frame,
+            (resized_width, resized_height),
+            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC,
+        )
+        # Letterbox rather than stretch, preserving a natural-looking face preview.
+        canvas = cv2.copyMakeBorder(
+            resized,
+            (target_height - resized_height) // 2,
+            (target_height - resized_height + 1) // 2,
+            (target_width - resized_width) // 2,
+            (target_width - resized_width + 1) // 2,
+            cv2.BORDER_CONSTANT,
+            value=(0, 0, 0),
+        )
+        encoded, buffer = cv2.imencode(".png", canvas)
         if not encoded:
             raise RuntimeError("Could not encode a camera preview frame.")
         return base64.b64encode(buffer).decode("ascii")
 
-    def _open_camera_preview(self, person_name: str) -> None:
-        """Display live frames while the camera worker waits for a face."""
+    def _open_camera_preview(self, person: Person) -> tuple[int, int]:
+        """Display a full-screen live feed and the card owner's details."""
         self._close_camera_preview(cancel=False)
         window = tk.Toplevel(self.root)
-        window.title(f"Camera — verifying {person_name}")
-        window.transient(self.root)
-        window.resizable(False, False)
-        body = ttk.Frame(window, padding=12)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text=f"Live camera — {person_name}", font=("TkDefaultFont", 12, "bold")).pack(
-            pady=(0, 8)
+        window.title(f"Camera — verifying {person.name}")
+        window.configure(bg="black")
+        # A separate fullscreen window leaves the main Tk event loop alive to
+        # process scanner events and update the live image during face inference.
+        window.attributes("-fullscreen", True)
+        self.preview_size = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        self.preview_label = ttk.Label(window, text="Starting camera…", anchor="center")
+        self.preview_label.pack(fill="both", expand=True)
+        self.preview_identity = tk.Label(
+            window,
+            text=f"{person.name}  |  Grade {person.grade}  |  Section {person.section}",
+            font=("TkDefaultFont", 24, "bold"),
+            bg="#111111",
+            fg="white",
+            padx=24,
+            pady=16,
         )
-        self.preview_label = ttk.Label(body, text="Starting camera…", width=64, anchor="center")
-        self.preview_label.pack()
-        ttk.Button(
-            body,
-            text="Cancel verification",
-            command=lambda: self._close_camera_preview(cancel=True),
-        ).pack(pady=(10, 0))
+        self.preview_identity.place(relx=0.5, rely=0.04, anchor="n")
+        self.preview_result = tk.Label(
+            window,
+            font=("TkDefaultFont", 34, "bold"),
+            padx=30,
+            pady=18,
+        )
+        cancel_button = ttk.Button(
+            window, text="Cancel verification", command=lambda: self._cancel_camera_preview()
+        )
+        cancel_button.place(relx=0.99, rely=0.02, anchor="ne")
         self.preview_window = window
-        window.protocol("WM_DELETE_WINDOW", lambda: self._close_camera_preview(cancel=True))
+        window.bind("<Escape>", lambda _event: self._cancel_camera_preview())
+        return self.preview_size
+
+    def _cancel_camera_preview(self) -> None:
+        # Closing the visual window signals the worker to stop at its next safe
+        # cancellation check; the worker still records the denied attempt.
+        self._close_camera_preview(cancel=True)
+
+    def _finish_result_flash(self) -> None:
+        self.result_flash_after = None
+        self._close_camera_preview(cancel=False)
+        self._start_next_pending()
+
+    def _start_next_pending(self) -> None:
+        if self.verification_in_progress or self.result_flash_after is not None:
+            return
+        # Skip queued scans that can be resolved immediately (unknown cards or
+        # stale templates) so they cannot strand later valid scans in the queue.
+        # A recognized person starts one camera worker, after which the loop pauses
+        # until that attempt and its short result flash finish.
+        while self.pending_uids and not self.verification_in_progress:
+            self._handle_uid(self.pending_uids.popleft())
+            if self.result_flash_after is not None:
+                return
 
     def _close_camera_preview(self, cancel: bool) -> None:
         if cancel and self.verification_cancel is not None:
@@ -629,7 +728,10 @@ class App:
         window = self.preview_window
         self.preview_window = None
         self.preview_label = None
+        self.preview_identity = None
+        self.preview_result = None
         self.preview_image = None
+        self.preview_size = (0, 0)
         if window is not None and window.winfo_exists():
             window.destroy()
 
@@ -637,6 +739,9 @@ class App:
         self.stop_scanner.set()
         if self.verification_cancel is not None:
             self.verification_cancel.set()
+        if self.result_flash_after is not None:
+            self.root.after_cancel(self.result_flash_after)
+            self.result_flash_after = None
         self._close_camera_preview(cancel=False)
         self.scanner_thread.join(timeout=1)
         try:

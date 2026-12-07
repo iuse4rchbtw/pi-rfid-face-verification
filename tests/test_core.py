@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from collections import deque
 from types import ModuleType, SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from pi_face_verify.faces import (
     OpenCVSFaceEngine,
     verify_from_camera,
 )
+from pi_face_verify.gui import App
 from pi_face_verify.hardware import MockRFIDReader, PN532Reader
 from pi_face_verify.models import FaceMatch
 
@@ -71,6 +73,21 @@ class DatabaseTests(unittest.TestCase):
                 )"""
             )
             connection.execute("INSERT INTO cards (uid, person_id) VALUES ('0102', 1)")
+            connection.execute(
+                """CREATE TABLE verification_events (
+                    id INTEGER PRIMARY KEY,
+                    uid TEXT NOT NULL,
+                    person_id INTEGER,
+                    success INTEGER NOT NULL,
+                    score REAL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            connection.execute(
+                """INSERT INTO verification_events (uid, person_id, success, score, detail)
+                   VALUES ('0102', 1, 1, 0.9, 'Old verification')"""
+            )
             connection.commit()
         finally:
             connection.close()
@@ -85,6 +102,11 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(updated.face_template, b"new-template")
         self.assertEqual(updated.face_model_id, "model-sha256")
         self.assertEqual(updated.cards, ("0102",))
+        old_event = migrated.recent_events()[0]
+        self.assertIsNone(old_event["latency_ms"])
+        migrated.record_verification("0102", 1, True, 0.95, "New verification", 321.5)
+        new_event = migrated.recent_events()[0]
+        self.assertEqual(new_event["latency_ms"], 321.5)
 
     def test_duplicate_card_rolls_back_person_creation(self) -> None:
         self.database.create_person("First", "9", "A", self.photo, b"first", ["0102"])
@@ -102,6 +124,25 @@ class DatabaseTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_scans_during_verification_are_queued_not_dropped(self) -> None:
+        class Status:
+            value = ""
+
+            def set(self, value: str) -> None:
+                self.value = value
+
+        app = App.__new__(App)
+        app.scan_callback = None
+        app.verification_in_progress = True
+        app.result_flash_after = None
+        app.pending_uids = deque()
+        app.status_var = Status()
+
+        app._handle_uid("04:a1:02:ff")
+
+        self.assertEqual(app.pending_uids, deque(["04A102FF"]))
+        self.assertIn("accepted", app.status_var.value)
+
     def test_face_detection_scales_large_photos_before_yunet(self) -> None:
         class FakeImage:
             def __init__(self, height: int, width: int):

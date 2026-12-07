@@ -72,6 +72,8 @@ class Database:
                     person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
                     success INTEGER NOT NULL CHECK (success IN (0, 1)),
                     score REAL,
+                    -- NULL means the attempt was card-only or predates latency tracking.
+                    latency_ms REAL,
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
@@ -87,6 +89,14 @@ class Database:
                     """ALTER TABLE people ADD COLUMN face_model_id TEXT NOT NULL
                        DEFAULT 'legacy-unversioned'"""
                 )
+            event_columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(verification_events)")
+            }
+            if "latency_ms" not in event_columns:
+                # Keep old audit rows and leave their duration unknown; do not
+                # present a fabricated zero as if it were a measured latency.
+                conn.execute("ALTER TABLE verification_events ADD COLUMN latency_ms REAL")
 
     def create_person(
         self,
@@ -218,12 +228,16 @@ class Database:
         success: bool,
         score: float | None,
         detail: str,
+        latency_ms: float | None = None,
     ) -> None:
         with self.connection() as conn:
             conn.execute(
-                """INSERT INTO verification_events (uid, person_id, success, score, detail)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (normalize_uid(uid), person_id, int(success), score, detail),
+                """INSERT INTO verification_events
+                   (uid, person_id, success, score, latency_ms, detail)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                # Card-only rejections pass None; verification workers provide
+                # their measured elapsed milliseconds, including camera shutdown.
+                (normalize_uid(uid), person_id, int(success), score, latency_ms, detail),
             )
 
     def counts(self) -> tuple[int, int, int]:
