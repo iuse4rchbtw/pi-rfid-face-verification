@@ -56,6 +56,7 @@ class App:
         self.preview_identity: tk.Label | None = None
         self.preview_result: tk.Label | None = None
         self.preview_cancel_button: ttk.Button | None = None
+        self.mock_kiosk_entry: tk.Entry | None = None
         self.preview_size = (0, 0)
         self.display_mode = "idle"
         self.active_surface = "admin"
@@ -869,6 +870,27 @@ class App:
         self.preview_cancel_button = ttk.Button(
             window, text="Cancel verification", command=lambda: self._cancel_camera_preview()
         )
+        if hasattr(self.reader, "feed"):
+            mock_controls = tk.Frame(window, bg="#111111", padx=12, pady=8)
+            mock_controls.place(relx=0.5, rely=0.98, anchor="s")
+            tk.Label(
+                mock_controls,
+                text="Mock RFID — enter card UID",
+                bg="#111111",
+                fg="white",
+            ).pack(side="left", padx=(0, 8))
+            self.mock_kiosk_entry = tk.Entry(
+                mock_controls,
+                textvariable=self.demo_uid_var,
+                width=20,
+            )
+            self.mock_kiosk_entry.pack(side="left")
+            self.mock_kiosk_entry.bind("<Return>", lambda _event: self._simulate_scan())
+            ttk.Button(
+                mock_controls,
+                text="Scan",
+                command=self._simulate_scan,
+            ).pack(side="left", padx=(8, 0))
         self.preview_window = window
         window.protocol("WM_DELETE_WINDOW", self._show_admin_window)
         window.bind("<F12>", lambda _event: self._show_admin_window())
@@ -895,6 +917,8 @@ class App:
             self.preview_window.attributes("-fullscreen", True)
             self.preview_window.lift()
             self.preview_window.focus_force()
+        if self.mock_kiosk_entry is not None:
+            self.mock_kiosk_entry.focus_set()
         self.active_surface = "kiosk"
 
     def _open_camera_preview(self, person: Person) -> tuple[int, int]:

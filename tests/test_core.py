@@ -454,6 +454,7 @@ class AdapterTests(unittest.TestCase):
         app.preview_identity = FakeWidget()
         app.preview_result = FakeWidget()
         app.preview_cancel_button = FakeWidget()
+        app.mock_kiosk_entry = None
         app.preview_image = object()
         app.display_mode = "result"
         app.active_surface = "admin"
@@ -510,6 +511,7 @@ class AdapterTests(unittest.TestCase):
         app = App.__new__(App)
         app.root = FakeRoot()
         app.preview_window = FakeWindow()
+        app.mock_kiosk_entry = None
 
         app._show_admin_window()
         self.assertTrue(app.root.visible)
@@ -518,6 +520,58 @@ class AdapterTests(unittest.TestCase):
         app._show_kiosk_window()
         self.assertFalse(app.root.visible)
         self.assertTrue(app.preview_window.visible)
+
+    def test_mock_kiosk_focuses_uid_entry_and_feeds_scanned_uid(self) -> None:
+        class FakeWindow:
+            def __init__(self) -> None:
+                self.visible = False
+
+            def deiconify(self) -> None:
+                self.visible = True
+
+            def attributes(self, _key: str, _value: bool) -> None:
+                return
+
+            def lift(self) -> None:
+                return
+
+            def focus_force(self) -> None:
+                return
+
+        class FakeVariable:
+            def __init__(self, value: str) -> None:
+                self.value = value
+
+            def get(self) -> str:
+                return self.value
+
+            def set(self, value: str) -> None:
+                self.value = value
+
+        class FakeEntry:
+            focused = False
+
+            def focus_set(self) -> None:
+                self.focused = True
+
+        class FakeRoot(FakeWindow):
+            def withdraw(self) -> None:
+                self.visible = False
+
+        app = App.__new__(App)
+        app.root = FakeRoot()
+        app.preview_window = FakeWindow()
+        app.mock_kiosk_entry = FakeEntry()
+        app.reader = MockRFIDReader()
+        app.demo_uid_var = FakeVariable("04A102FF")
+
+        app._show_kiosk_window()
+        self.assertTrue(app.mock_kiosk_entry.focused)
+
+        app._simulate_scan()
+
+        self.assertEqual(app.reader.read_uid(0.01), "04A102FF")
+        self.assertEqual(app.demo_uid_var.get(), "")
 
     def test_scans_during_verification_are_queued_not_dropped(self) -> None:
         class Status:
@@ -666,6 +720,32 @@ class AdapterTests(unittest.TestCase):
 
         self.assertTrue(match.matched)
         self.assertEqual(match.score, 0.9)
+
+    def test_camera_aborts_immediately_when_multiple_faces_are_detected(self) -> None:
+        class CameraStub:
+            captures = 0
+
+            def capture(self) -> int:
+                self.captures += 1
+                return self.captures
+
+        class MultipleFacesEngine:
+            def verify(self, _template: bytes, _image: int) -> FaceMatch:
+                raise FaceDetectionError(2)
+
+        camera = CameraStub()
+        wait_updates: list[tuple[float, int]] = []
+        with self.assertRaisesRegex(FaceDetectionError, "found 2"):
+            verify_from_camera(
+                camera,
+                MultipleFacesEngine(),
+                b"template",
+                timeout_seconds=5,
+                on_wait=lambda remaining, count: wait_updates.append((remaining, count)),
+            )
+
+        self.assertEqual(camera.captures, 1)
+        self.assertEqual(wait_updates, [])
 
     def test_camera_wait_stops_at_timeout(self) -> None:
         class CameraStub:

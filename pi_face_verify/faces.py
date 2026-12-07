@@ -10,7 +10,7 @@ from .models import Camera, FaceEngine, FaceMatch
 
 
 class FaceDetectionError(ValueError):
-    """Retryable camera condition: the frame has zero or multiple faces."""
+    """A frame does not contain exactly one face."""
 
     def __init__(self, count: int):
         self.count = count
@@ -56,8 +56,10 @@ def verify_from_camera(
         try:
             match = engine.verify(template, image)
         except FaceDetectionError as exc:
-            # Missing or multiple faces are normal while someone moves into frame.
-            # Other camera/model errors are not retried; they fail the verification.
+            # Wait through empty frames while the person moves into view, but
+            # fail immediately if anyone else is also in the camera frame.
+            if exc.count != 0:
+                raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(

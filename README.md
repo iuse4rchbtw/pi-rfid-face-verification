@@ -11,7 +11,7 @@ Normal startup defaults to production adapters: PN532 RFID over I2C, a USB camer
 python -m pi_face_verify.app
 ```
 
-The main screen continuously waits for card scans. A known, registered card starts a face check; an unknown card is denied without activating the camera. With `opencv` or `picamera2` camera mode, the camera starts only after a known card scan, waits up to 10 seconds for exactly one face, and then compares it to that person's stored face template. If no single face appears in that time, the attempt fails closed. The camera is stopped after the attempt. Only one face-verification camera session runs at once.
+The main screen continuously waits for card scans. A known, registered card starts a face check; an unknown card is denied without activating the camera. With `opencv` or `picamera2` camera mode, the camera starts only after a known card scan and waits up to 10 seconds for one face to appear. Empty frames are retried; detecting multiple faces immediately fails closed without comparing any face to the stored template. The camera is stopped after the attempt. Only one face-verification camera session runs at once.
 
 The app opens one persistent, full-screen user-facing display. It shows **Waiting for card scan...** while idle, switches to the live webcam with the card owner's name, grade, and section during verification, briefly shows **ACCESS GRANTED** or **ACCESS DENIED**, then returns to the waiting message. The same window is reused for every state. The admin window and user-facing display are mutually exclusive: press **F12** to switch between them, and only the selected window remains visible. The RFID reader keeps polling during verification and while the result is shown; scans received during that time are queued in order rather than dropped. Press **Escape** or select **Cancel verification** to cancel an active camera check.
 
@@ -43,7 +43,7 @@ The demo launchers explicitly force mock RFID, file-based camera input, and exac
 bash run-demo.sh
 ```
 
-On Windows PowerShell, run `.\run-demo.ps1`. The demo overview has a manual RFID UID entry; when a known card is simulated, choose an image to check. Demo verification passes only when that file's bytes are identical to the enrollment photo. File-camera mode does not have the 10-second camera wait. This is only for practicing the screens and persistence: demo verification is **not face recognition and must never be used for access control**.
+On Windows PowerShell, run `.\run-demo.ps1`. With mock RFID, both the admin footer and user-facing kiosk have a UID entry; the kiosk focuses its field when opened. Enter a known card UID to simulate a scan, then choose an image to check. Demo verification passes only when that file's bytes are identical to the enrollment photo. File-camera mode does not have the 10-second camera wait. This is only for practicing the screens and persistence: demo verification is **not face recognition and must never be used for access control**.
 
 ### Test a USB webcam on Windows
 
