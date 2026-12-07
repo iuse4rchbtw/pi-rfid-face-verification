@@ -93,6 +93,22 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no longer exists"):
             self.database.delete_person(person.id)
 
+    def test_recent_events_returns_all_records(self) -> None:
+        for index in range(1, 13):
+            self.database.record_verification(
+                f"{index:02X}",
+                None,
+                False,
+                None,
+                "Unregistered card",
+            )
+
+        events = self.database.recent_events()
+
+        self.assertEqual(len(events), 12)
+        self.assertEqual(events[0]["uid"], "0C")
+        self.assertEqual(events[-1]["uid"], "01")
+
     def test_migrates_existing_people_to_unknown_model_and_reenroll_preserves_cards(self) -> None:
         legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
         connection = sqlite3.connect(legacy_path)

@@ -130,6 +130,7 @@ class App:
 
     def _build_overview(self) -> None:
         self.overview.columnconfigure((0, 1, 2), weight=1)
+        self.overview.columnconfigure(3, weight=0)
         self.overview.rowconfigure(2, weight=1)
         self.count_vars = [tk.StringVar(value="0") for _ in range(3)]
         labels = ("People enrolled", "RFID cards", "Verification attempts")
@@ -158,6 +159,13 @@ class App:
             self.events_tree.heading(key, text=title)
             self.events_tree.column(key, width=width, anchor="w")
         self.events_tree.grid(row=2, column=0, columnspan=3, sticky="nsew")
+        events_scrollbar = ttk.Scrollbar(
+            self.overview,
+            orient="vertical",
+            command=self.events_tree.yview,
+        )
+        events_scrollbar.grid(row=2, column=3, sticky="ns")
+        self.events_tree.configure(yscrollcommand=events_scrollbar.set)
         self.events_tree.tag_configure("denied", foreground="#a02f2f")
         self.events_tree.tag_configure("granted", foreground="#26764a")
 

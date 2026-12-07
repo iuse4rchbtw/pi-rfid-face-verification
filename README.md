@@ -15,7 +15,7 @@ The main screen continuously waits for card scans. A known, registered card star
 
 The app opens one persistent, full-screen user-facing display. It shows **Waiting for card scan...** while idle, switches to the live webcam with the card owner's name, grade, and section during verification, briefly shows **ACCESS GRANTED** or **ACCESS DENIED**, then returns to the waiting message. The same window is reused for every state. The admin window and user-facing display are mutually exclusive: press **F12** to switch between them, and only the selected window remains visible. The RFID reader keeps polling during verification and while the result is shown; scans received during that time are queued in order rather than dropped. Press **Escape** or select **Cancel verification** to cancel an active camera check.
 
-The recent activity table includes verification latency in milliseconds. This measures the elapsed time for a known card's face-verification attempt, including camera startup/shutdown; unknown cards have no face-verification latency. Existing event history is migrated automatically and keeps a blank latency because its duration was not recorded.
+The recent activity table displays all verification events and includes latency in milliseconds. This measures the elapsed time for a known card's face-verification attempt, including camera startup/shutdown; unknown cards have no face-verification latency. Scroll the table to see older events. Existing event history is migrated automatically and keeps a blank latency because its duration was not recorded.
 
 ## Bulk-register a directory of faces
 

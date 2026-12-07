@@ -280,13 +280,12 @@ class Database:
             events = conn.execute("SELECT COUNT(*) FROM verification_events").fetchone()[0]
         return int(people), int(cards), int(events)
 
-    def recent_events(self, limit: int = 8) -> list[sqlite3.Row]:
+    def recent_events(self) -> list[sqlite3.Row]:
         with self.connection() as conn:
             return conn.execute(
                 """SELECT e.*, p.name FROM verification_events e
                    LEFT JOIN people p ON p.id = e.person_id
-                   ORDER BY e.id DESC LIMIT ?""",
-                (limit,),
+                   ORDER BY e.id DESC"""
             ).fetchall()
 
     @staticmethod
